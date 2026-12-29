@@ -20,8 +20,8 @@ Mouseaim is a native macOS utility for mouse and trackpad gestures, screenshots,
     <th width="50%">在贴图总览里多选、分享</th>
   </tr>
   <tr>
-    <td><a href="docs/media/region-capture.gif"><img width="720" src="docs/media/region-capture.gif" alt="实机演示，框选访达窗口的一部分，松开后从浮条贴图"></a></td>
-    <td><a href="docs/media/pin-gallery.jpg"><img width="720" src="docs/media/pin-gallery.jpg" alt="贴图总览，已选中三张贴图，右下角可分享"></a></td>
+    <td width="50%"><a href="docs/media/region-capture.gif"><img src="docs/media/region-capture.gif" alt="实机演示，框选访达窗口的一部分，松开后从浮条贴图"></a></td>
+    <td width="50%"><a href="docs/media/pin-gallery.jpg"><img src="docs/media/pin-gallery.jpg" alt="贴图总览，已选中三张贴图，右下角可分享"></a></td>
   </tr>
 </table>
 
@@ -35,8 +35,8 @@ Mouseaim is a native macOS utility for mouse and trackpad gestures, screenshots,
     <th width="50%">录完后转为 GIF</th>
   </tr>
   <tr>
-    <td><a href="docs/media/region-recording.gif"><img width="720" src="docs/media/region-recording.gif" alt="实机演示，框选、开始录屏、移动录制区域并停止"></a></td>
-    <td><a href="docs/media/recording-gif.jpg"><img width="720" src="docs/media/recording-gif.jpg" alt="录屏保存后，浮条上可以点转为 GIF 或打开"></a></td>
+    <td width="50%"><a href="docs/media/region-recording.gif"><img src="docs/media/region-recording.gif" alt="实机演示，框选、开始录屏、移动录制区域并停止"></a></td>
+    <td width="50%"><a href="docs/media/recording-gif.jpg"><img src="docs/media/recording-gif.jpg" alt="录屏保存后，浮条上可以点转为 GIF 或打开"></a></td>
   </tr>
 </table>
 
@@ -50,8 +50,8 @@ Mouseaim is a native macOS utility for mouse and trackpad gestures, screenshots,
     <th width="50%">粘贴，记住打开圆盘时指向的输入框</th>
   </tr>
   <tr>
-    <td><a href="docs/media/pin-zoom.gif"><img width="720" src="docs/media/pin-zoom.gif" alt="界面演示，长按中键贴图，两张图片重叠时单独缩放最上层图片"></a></td>
-    <td><a href="docs/media/pointer-paste.jpg"><img width="720" src="docs/media/pointer-paste.jpg" alt="在选片备注处打开圆盘，滑到粘贴后松手"></a></td>
+    <td width="50%"><a href="docs/media/pin-zoom.gif"><img src="docs/media/pin-zoom.gif" alt="界面演示，长按中键贴图，两张图片重叠时单独缩放最上层图片"></a></td>
+    <td width="50%"><a href="docs/media/pointer-paste.jpg"><img src="docs/media/pointer-paste.jpg" alt="在选片备注处打开圆盘，滑到粘贴后松手"></a></td>
   </tr>
 </table>
 

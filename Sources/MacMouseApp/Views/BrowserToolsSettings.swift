@@ -8,15 +8,11 @@ struct BrowserToolsSettings: View {
     @Binding var selectedTool: String?
     @State private var discovered: [String] = []
     @State private var pinned: [String] = []
-    @State private var recording: ActionDescriptor?
-    @State private var manual = false
-    @State private var label = ""
     @State private var browsers: [NSRunningApplication] = []
     @State private var selected: pid_t = 0
     @State private var scanning = false
     @State private var refreshID = UUID()
 
-    private var bundle: String? { browsers.first(where: { $0.processIdentifier == selected })?.bundleIdentifier }
     private var row: [String] {
         guard appState.config.browserTools == nil else { return appState.config.browserRow }
         return appState.config.forBrowserWindow(pinned.compactMap(BrowserTool.init(id:))).browserRow
@@ -65,27 +61,10 @@ struct BrowserToolsSettings: View {
                     }
                 }
             }
-            if bundle != nil {
-                Button("手动添加扩展快捷键…", systemImage: "keyboard") {
-                    label = ""
-                    manual = true
-                }
-                .buttonStyle(.link)
-                .help("录入扩展在当前浏览器中的快捷键，仅对该浏览器生效")
-                .disabled(row.count >= PanelLayout.maxWheelTools)
-                .alert("手动添加扩展", isPresented: $manual) {
-                    TextField("扩展名称", text: $label)
-                    Button("取消", role: .cancel) {}
-                    Button("录入快捷键…") {
-                        let tool = BrowserTool(label.trimmingCharacters(in: .whitespacesAndNewlines))
-                        recording = ActionCatalog.descriptor(for: tool.id, customActions: [:])
-                    }
-                    .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || label.count > 64)
-                } message: {
-                    Text("请先在当前浏览器为扩展设置快捷键，再在这里录入相同的组合键。")
-                }
-            }
-            if !scanning && discovered.isEmpty {
+            if !scanning && discovered.contains(where: { !pinned.contains($0) }) {
+                Text("要使用未固定的扩展，先在浏览器工具栏固定它，再点「读取扩展」。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if !scanning && discovered.isEmpty {
                 Text(browsers.isEmpty ? "请先打开浏览器窗口。" : "未读到扩展，请检查辅助功能权限或使用「扩展列表」。")
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -107,19 +86,7 @@ struct BrowserToolsSettings: View {
             discovered = pinned + installed.map(\.id)
             scanning = false
         }
-        .sheet(item: $recording) { action in
-            ShortcutRecorderSheet { combo in
-                guard let bundle, let stroke = ShortcutParser.parse(combo),
-                      !stroke.modifiers.intersection([.command, .option, .control]).isEmpty else {
-                    appState.showToast("请使用包含 ⌘、⌥ 或 ⌃ 的组合键。")
-                    return
-                }
-                appState.config.setBrowserShortcut(combo, id: action.id, in: bundle)
-                if !row.contains(action.id), row.count < PanelLayout.maxWheelTools { save(row + [action.id]) }
-                else { appState.persistConfig() }
-            }
-        }
-        .onAppear { if appState.monitorRuntime { refresh() } }
+        .onAppear(perform: refresh)
         .onChange(of: selected) {
             selectedTool = nil
             pinned = []
@@ -131,8 +98,7 @@ struct BrowserToolsSettings: View {
 
     private func option(_ id: String) -> some View {
         let item = ActionCatalog.descriptor(for: id, customActions: [:])
-        let shortcut = appState.config.browserShortcut(id, in: bundle)
-        let needsKey = BrowserTool(id: id) != nil && !pinned.contains(id) && shortcut == nil
+        let needsPin = BrowserTool(id: id) != nil && !pinned.contains(id)
         let position = row.firstIndex(of: id)
         return HStack(spacing: 9) {
             Toggle(isOn: Binding(get: { row.contains(id) }, set: { add in
@@ -146,28 +112,12 @@ struct BrowserToolsSettings: View {
                 }
             }
             .toggleStyle(.checkbox)
-            .disabled(!row.contains(id) && (needsKey || row.count >= PanelLayout.maxWheelTools))
+            .disabled(!row.contains(id) && (needsPin || row.count >= PanelLayout.maxWheelTools))
             .help(item.title)
             Spacer(minLength: 0)
-            if let bundle, BrowserTool(id: id) != nil || id == "translatePage" {
-                Menu {
-                    Button("录入浏览器快捷键…") { recording = item }
-                    if shortcut != nil {
-                        Button("移除快捷键") {
-                            appState.config.setBrowserShortcut(nil, id: id, in: bundle)
-                            appState.persistConfig()
-                        }
-                    }
-                } label: {
-                    if let shortcut { Text(shortcut.display) }
-                    else if needsKey { Text("未固定") }
-                    else { Image(systemName: "keyboard") }
-                }
-                .menuStyle(.borderlessButton).fixedSize()
-                .help("录入当前浏览器中已设置的快捷键，仅对该浏览器生效")
-                .accessibilityLabel("\(item.title)的浏览器快捷键")
-                .accessibilityValue(shortcut?.display ?? (needsKey ? "未固定" : "未设置"))
-                .accessibilityHint("仅对当前浏览器生效")
+            if needsPin {
+                Text("未固定").font(.callout).foregroundStyle(.secondary)
+                    .help("先在浏览器的工具栏中固定此扩展，再点「读取扩展」。")
             }
             if let position {
                 Menu {

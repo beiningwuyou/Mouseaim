@@ -7,10 +7,7 @@ final class ShortcutLibrary: NSObject, ObservableObject {
     @Published private(set) var items: [AppleShortcut] = []
     @Published private(set) var loading = false
     @Published private(set) var failed = false
-    @Published var query = "" {
-        didSet { selectedID = nil }
-    }
-    @Published private(set) var selectedID: String?
+    @Published var query = ""
     var onFeedback: ((String) -> Void)?
     private var panel: ShortcutListPanel?
 
@@ -22,7 +19,6 @@ final class ShortcutLibrary: NSObject, ObservableObject {
     func refresh() {
         guard !loading else { return }
         loading = true
-        selectedID = nil
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) { () -> [AppleShortcut]? in
                 let command = Process()
@@ -103,25 +99,6 @@ final class ShortcutLibrary: NSObject, ObservableObject {
         query = ""
     }
 
-    fileprivate func handleKey(_ event: NSEvent) -> Bool {
-        if event.keyCode == 53 {
-            dismiss()
-            return true
-        }
-        guard [125, 126, 36, 76].contains(event.keyCode) else { return false }
-        guard !loading, !failed else { return true }
-        let rows = results
-        guard !rows.isEmpty else { return true }
-        let index = rows.firstIndex { $0.id == selectedID } ?? 0
-        switch event.keyCode {
-        case 125: selectedID = rows[min(rows.count - 1, index + 1)].id
-        case 126: selectedID = rows[max(0, index - 1)].id
-        default:
-            if !event.isARepeat { runItem(rows[index]) }
-        }
-        return true
-    }
-
     func runItem(_ item: AppleShortcut) {
         guard panel?.isKeyWindow == true, !loading, !failed, results.contains(item),
               UUID(uuidString: item.id) != nil else { return }
@@ -165,14 +142,5 @@ private final class ShortcutListPanel: NSPanel {
     override func resignKey() {
         super.resignKey()
         library?.dismiss()
-    }
-
-    override func sendEvent(_ event: NSEvent) {
-        // Preserve arrows, Return and Escape for an active input method.
-        if event.type == .keyDown,
-           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-           (firstResponder as? NSTextView)?.hasMarkedText() != true,
-           library?.handleKey(event) == true { return }
-        super.sendEvent(event)
     }
 }

@@ -54,7 +54,6 @@ struct MainSettingsView: View {
                     Button("查看本页帮助", systemImage: "questionmark.circle") { showingHelp.toggle() }
                         .labelStyle(.iconOnly)
                         .help("查看「\(appState.selectedSection.title)」帮助")
-                        .keyboardShortcut("/", modifiers: [.command, .shift])
                         .popover(isPresented: $showingHelp, arrowEdge: .top) {
                             SettingsHelp(section: appState.selectedSection, button: appState.selectedButton,
                                          config: appState.config)
@@ -99,8 +98,11 @@ struct MainSettingsView: View {
             }
         } message: {
             Text(appState.isRecording
-                 ? "将停止录屏并把视频复制到剪贴板，清空剪贴板历史，隐藏中转站，暂停鼠标、触控板和访达自定义菜单。已存档文件会保留。"
+                 ? "将停止录屏并保存视频，清空剪贴板历史，隐藏中转站，暂停鼠标、触控板和访达自定义菜单。已存档文件会保留。"
                  : "将暂停鼠标、触控板和访达自定义菜单，隐藏中转站并清空剪贴板历史。系统剪贴板和已存档文件会保留。")
+        }
+        .sheet(isPresented: $appState.showingGuide, onDismiss: appState.guideDismissed) {
+            GuideView(appState: appState)
         }
         .sheet(item: $appState.finderSheet) { sheet in
             switch sheet.content {
@@ -125,11 +127,13 @@ struct MainSettingsView: View {
 
     @ViewBuilder private var detail: some View {
         switch appState.selectedSection {
+        case .privacy: PrivacySettingsView(appState: appState)
         case .general: GeneralSettingsView(appState: appState)
         case .scroll: ScrollSettingsView(appState: appState)
         case .keys: KeysGesturesView(appState: appState)
         case .menu: FinderMenuView(appState: appState)
         case .basket: BasketSettingsView(appState: appState)
+        case .phrases: PhraseSettingsView(library: appState.phrases, ai: appState.ai)
         case .clipboard: ClipboardSettingsView(appState: appState, archive: appState.archive)
         case .capture: CaptureSettingsView(appState: appState, archive: appState.archive)
         case .recording: RecordingSettingsView(appState: appState)
@@ -137,7 +141,7 @@ struct MainSettingsView: View {
         case .library: ActionLibraryView(appState: appState)
         case .rules: AppRulesView(appState: appState)
         case .aiServices: AIServicesView(ai: appState.ai)
-        case .skills: AISkillsView(ai: appState.ai)
+        case .skills: AISkillsView(appState: appState, ai: appState.ai)
         }
     }
 }

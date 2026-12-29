@@ -1,5 +1,19 @@
 import Foundation
 
+public enum BasketSource: String, CaseIterable, Codable, Sendable {
+    case finder, desktop, photos, browser, pins
+
+    public var title: String {
+        switch self {
+        case .finder: "访达"
+        case .desktop: "桌面"
+        case .photos: "照片"
+        case .browser: "浏览器"
+        case .pins: "桌面贴图"
+        }
+    }
+}
+
 public enum BasketDragButton: String, Codable, Sendable {
     case off, back, front
 
@@ -15,6 +29,9 @@ public enum BasketDragButton: String, Codable, Sendable {
 extension MacMouseConfiguration {
     public var monitorsBasketClicks: Bool {
         preferences.enabled && preferences.fileBasketEnabled
+            && !preferences.collectionSources.isEmpty
+            && (preferences.doubleRightClickToCollect
+                || preferences.collectButton != .off || rules.contains { $0.doubleRightClickToCollect == true })
     }
 
     public var monitorsBasketDrags: Bool {

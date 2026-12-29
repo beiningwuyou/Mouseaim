@@ -148,9 +148,9 @@ struct ClipboardExportView: View {
             HStack {
                 Spacer()
                 if saving { ProgressView().controlSize(.small) }
-                Button("取消", action: onCancel).keyboardShortcut(.cancelAction)
+                Button("取消", action: onCancel)
                 Button("保存", action: save)
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                               || (format == .custom && customExtension.isEmpty))
             }

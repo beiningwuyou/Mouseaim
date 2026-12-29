@@ -42,11 +42,35 @@ final class ConfigAndDeviceTests: XCTestCase {
         XCTAssertEqual(store.load(), expected)
     }
 
+    func testLegacyMiddleUpDoesNotBecomeHoldUpAndNewBindingSurvivesExport() throws {
+        let store = ConfigStore(baseDirectory: tempRoot)
+        var config = MacMouseConfiguration.default
+        let oldBinding = Data(#"{"click":"copy","hold":"panel","drag":"spaces","left":"prev","right":"next","up":"paste","down":"undo"}"#.utf8)
+        config.keys[.middle] = try JSONDecoder().decode(KeyBinding.self, from: oldBinding)
+        XCTAssertEqual(config.binding(for: .middle).holdUp, "none")
+        try JSONEncoder().encode(config).write(to: store.configFileURL)
+        config = store.load()
+        XCTAssertEqual(config.binding(for: .middle).holdUp, "none")
+        XCTAssertEqual(config.binding(for: .middle).up, "none")
+        XCTAssertEqual(config.binding(for: .middle).click, "copy")
+        XCTAssertEqual(config.middleHoldLayout(for: .browser), config.panelLayout(for: .browser))
+
+        config.keys[.middle]?.holdUp = "paste"
+        config.keys[.middle]?.desktopSpeed = 145
+        let data = try store.exportJSONData(for: config)
+        XCTAssertEqual(try store.importJSONData(data), config)
+        XCTAssertEqual(store.load(), config)
+        XCTAssertEqual(store.load().binding(for: .middle).action(for: .up), "none")
+        config.keys[.middle]?.holdUp = "none"
+        try store.save(config)
+        XCTAssertEqual(store.load().binding(for: .middle).holdUp, "none")
+    }
+
     func testConfigPersistenceMenuSnapshotIncludesCustomActionsAndCascadeRemoval() throws {
         let store = ConfigStore(baseDirectory: tempRoot.appendingPathComponent("app", isDirectory: true))
 
         var config = MacMouseConfiguration.default
-        let custom = CustomAction(id: "user1", name: "构建项目", type: .shortcut, target: "⌘B")
+        let custom = CustomAction(id: "user1", name: "构建项目", type: .appleShortcut, target: "构建项目")
         config.customActions[custom.id] = custom
         config.keys[.back]?.click = custom.id
         config.menu[.file]?.append(FinderMenuEntry(id: custom.id, enabled: true, level: .more, customTitle: "快速构建"))
@@ -382,15 +406,44 @@ extension ConfigAndDeviceTests {
 
     func testMiddleButtonFiltersUnsupportedGesturesPerField() throws {
         var value = MacMouseConfiguration.default
-        value.keys[.middle] = KeyBinding(click: "panel", hold: "kbd-⌘M", drag: "spaces",
+        value.keys[.middle] = KeyBinding(click: "panel", hold: "pinClipboard", drag: "spaces",
                                          left: "region", right: "clipboard", up: "copy", down: "paste")
+        value.keys[.middle]?.holdUp = "panel"
         let store = ConfigStore(baseDirectory: tempRoot)
         let imported = try store.importJSONData(JSONEncoder().encode(value))
         let binding = imported.binding(for: .middle)
-        XCTAssertEqual(binding, KeyBinding(click: "native", hold: "kbd-⌘M", drag: "spaces",
+        XCTAssertEqual(binding, KeyBinding(click: "native", hold: "pinClipboard", drag: "spaces",
                                            left: "prev", right: "clipboard"))
         XCTAssertEqual(binding.action(for: .up), "none")
         XCTAssertEqual(binding.action(for: .down), "none")
+        XCTAssertEqual(store.load(), imported)
+        XCTAssertEqual(imported.applyingMousePolicy(), imported)
+    }
+
+    func testLegacyKeyboardActionsCannotTakeOverMouseOrPanelBindingsAfterImport() throws {
+        let store = ConfigStore(baseDirectory: tempRoot)
+        let disabled = CustomAction(id: "legacy-build", name: "旧构建", type: .shortcut, target: "⌘B")
+        var legacy = MacMouseConfiguration.default
+        legacy.customActions[disabled.id] = disabled
+        legacy.keys[.front]?.click = "kbd-⌘F"
+        legacy.keys[.back]?.click = disabled.id
+        legacy.keys[.middle] = KeyBinding(click: "kbd-⌘M", hold: disabled.id, drag: "spaces",
+                                          left: "kbd-⌘S", right: "clipboard")
+        legacy.keys[.middle]?.holdUp = "kbd-⌘B"
+        legacy.usesAppPanels = true
+        legacy.wheels[.global]?[0] = "kbd-⌘B"
+        legacy.wheels[.global]?[1] = disabled.id
+        legacy.setPanelTools([disabled.id, "kbd-⌘C", "copy"], for: .global)
+        let imported = try store.importJSONData(JSONEncoder().encode(legacy))
+        XCTAssertEqual(imported.binding(for: .front).click, "forward")
+        XCTAssertEqual(imported.binding(for: .back).click, "back")
+        XCTAssertEqual(imported.binding(for: .middle),
+                       KeyBinding(click: "native", hold: "panel", drag: "spaces", left: "prev", right: "clipboard"))
+        XCTAssertEqual(imported.panelLayout(for: .global).slots.prefix(2), ["none", "none"])
+        XCTAssertEqual(imported.panelLayout(for: .global).tools, ["copy"])
+        XCTAssertEqual(imported.customActions[disabled.id], disabled, "Keep the legacy definition available for removal or export")
+        XCTAssertFalse(CustomActionType.allCases.contains(.shortcut))
+        XCTAssertFalse(ActionCatalog.assignableActionIDs(customActions: imported.customActions).contains(disabled.id))
         XCTAssertEqual(store.load(), imported)
         XCTAssertEqual(imported.applyingMousePolicy(), imported)
     }
@@ -401,19 +454,23 @@ extension ConfigAndDeviceTests {
         var value = MacMouseConfiguration.default
         value.customActions[custom.id] = custom
         value.keys[.middle] = KeyBinding(click: "native", hold: custom.id, drag: "spaces",
-                                         left: custom.id, right: "kbd-⌘S")
+                                         left: custom.id, right: "save")
+        value.keys[.middle]?.holdUp = custom.id
         try store.save(value)
         value = store.load()
         XCTAssertEqual(value.binding(for: .middle).left, custom.id)
+        XCTAssertEqual(value.binding(for: .middle).holdUp, custom.id)
         value.removeCustomAction(id: custom.id)
+        XCTAssertEqual(value.binding(for: .middle).holdUp, "none")
         try store.save(value)
         XCTAssertEqual(store.load().binding(for: .middle),
-                       KeyBinding(click: "native", hold: "none", drag: "spaces", left: "none", right: "kbd-⌘S"))
+                       KeyBinding(click: "native", hold: "none", drag: "spaces", left: "none", right: "save"))
     }
 
     func testOldMappingsCannotOverrideFixedButtons() throws {
         let store = ConfigStore(baseDirectory: tempRoot)
         var legacy = MacMouseConfiguration.default
+        legacy.schemaVersion = 4
         legacy.keys[.left] = KeyBinding(click: "save", hold: "search", drag: "dirs")
         legacy.keys[.right] = KeyBinding(click: "close", hold: "none")
         legacy.preferences.doubleRightClickToCollect = false

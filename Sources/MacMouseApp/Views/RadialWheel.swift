@@ -52,7 +52,6 @@ struct RadialWheel: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var centerHover = false
-    @FocusState private var focusedSlot: Int?
     @State private var rotation: Int?
     @State private var hover: Int?
     @State private var hideMenu: Int?
@@ -272,7 +271,6 @@ struct RadialWheel: View {
                 .opacity(movement?.source == index ? 0.35 : 1)
             }
             .buttonStyle(.plain)
-            .focused($focusedSlot, equals: index)
             .onHover { inside in
                 if inside { hover = index } else if hover == index { hover = nil }
             }
@@ -281,18 +279,6 @@ struct RadialWheel: View {
             Group {
                 if let action {
                     button
-                        .onKeyPress(.leftArrow) {
-                            guard index > 0 else { return .ignored }
-                            swap(index, index - 1)
-                            focusedSlot = index - 1
-                            return .handled
-                        }
-                        .onKeyPress(.rightArrow) {
-                            guard index + 1 < slots.count, slots.count == 8 || assigned(index + 1) else { return .ignored }
-                            swap(index, index + 1)
-                            focusedSlot = index + 1
-                            return .handled
-                        }
                         .help(slots.count > 8 ? "\(action.title) · 拖动交换，右键移除" : "\(action.title) · 拖动交换，长按或右键点按可隐藏")
                         .contextMenu {
                             Menu("交换位置") {
@@ -362,10 +348,14 @@ struct BrowserToolIcon: View {
 extension ActionDescriptor {
     var selectionHint: String? {
         switch id {
-        case "organize": "将选中的口述整理为编程任务，预览后再替换"
-        case "quickSkills": "从已启用的 Skill 中选择"
+        case "organize": "按设定的风格或 Skill 整理选文"
+        case "quickSkills": "打开 AI 面板，或直接运行已启用的 Skill"
         case "ai": "打开 AI 面板，选择 Skill 处理文本"
+        case "phrases": "按分类选择常用语，点名称粘贴到原应用"
+        case "localSkill": "在本机按设定步骤处理文字"
         case "clipboard": "打开剪贴板历史记录"
+        case "paste": "将剪贴板内容粘贴到唤出面板时指针所在的位置"
+        case "pinClipboard": "将剪贴板中的图片贴在桌面上，无需开启历史记录"
         case "commands": "选择并运行系统快捷指令"
         case "fullScreenshot": "截取当前屏幕"
         case "fullRecord": "开始或停止全屏录制"
@@ -384,6 +374,7 @@ struct PanelTools: View {
     let selected: Int?
     let recording: Bool
     var offsetIndex = 8
+    var fixedPrefix = 0
     var perform: ((String) -> Void)? = nil
     var reorder: ((Int, Int) -> Void)? = nil
     var rehearse: ((Int?) -> Void)? = nil
@@ -399,7 +390,7 @@ struct PanelTools: View {
 
     @ViewBuilder var body: some View {
         if !ids.isEmpty {
-            if reorder != nil && ids.count > 1 {
+            if reorder != nil && ids.count - fixedPrefix > 1 {
                 strip.highPriorityGesture(reorderGesture)
             } else {
                 strip
@@ -425,7 +416,8 @@ struct PanelTools: View {
         let width = RadialWheelMath.utilityWidth
         let start = Int(floor(value.startLocation.x / width))
         let target = Int(floor(value.location.x / width))
-        guard ids.indices.contains(start), ids.indices.contains(target),
+        guard start >= fixedPrefix, target >= fixedPrefix,
+              ids.indices.contains(start), ids.indices.contains(target),
               (0..<RadialWheelMath.utilityHeight).contains(value.location.y) else { return nil }
         return ToolDrag(source: start, target: target, offset: value.translation.width)
     }
@@ -466,6 +458,7 @@ struct PanelTools: View {
             Text(stop ? "停止录屏" : action.shortTitle)
                 .font(.callout.weight(chosen ? .semibold : .regular))
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .truncationMode(.tail)
                 .padding(.horizontal, 3)
                 .foregroundStyle(.primary)
@@ -479,28 +472,18 @@ struct PanelTools: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         return Group {
-            if let perform, let reorder {
+            if let perform, let reorder, index >= fixedPrefix {
                 Button { perform(id) } label: { label }
                     .buttonStyle(.plain)
                     .focused($focusedID, equals: id)
-                    .onKeyPress(.leftArrow) {
-                        guard index > 0 else { return .ignored }
-                        reorder(index, index - 1)
-                        return .handled
-                    }
-                    .onKeyPress(.rightArrow) {
-                        guard index + 1 < ids.count else { return .ignored }
-                        reorder(index, index + 1)
-                        return .handled
-                    }
                     .onHover { inside in
                         if inside { hover = index } else if hover == index { hover = nil }
                     }
                     .accessibilityLabel(title)
                     .accessibilityValue("第 \(index + 1) 项，共 \(ids.count) 项")
-                    .accessibilityHint(offsetIndex == 8 ? "点按替换工具，按左右方向键排序" : "点按定位到工具栏设置，按左右方向键排序")
+                    .accessibilityHint(offsetIndex == 8 ? "点按替换工具，拖动排序" : "点按定位到工具栏设置，拖动排序")
                     .accessibilityActions {
-                        if index > 0 { Button("向左移动") { reorder(index, index - 1) } }
+                        if index > fixedPrefix { Button("向左移动") { reorder(index, index - 1) } }
                         if index + 1 < ids.count { Button("向右移动") { reorder(index, index + 1) } }
                     }
             } else if let rehearse {

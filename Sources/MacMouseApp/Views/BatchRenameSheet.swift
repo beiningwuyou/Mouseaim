@@ -27,7 +27,7 @@ struct BatchRenameSheet: View {
 
     private var targetURLs: [URL] {
         if let realURLs { return realURLs }
-        let demoRoot = URL(fileURLWithPath: "/Mouseaim-Demo/Desktop/项目素材", isDirectory: true)
+        let demoRoot = URL(fileURLWithPath: "/Users/demo/Desktop/项目素材", isDirectory: true)
         return appState.sampleFiles.map { demoRoot.appendingPathComponent($0) }
     }
 
@@ -126,9 +126,9 @@ struct BatchRenameSheet: View {
 
                 Spacer()
 
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
                 Button(isRealMode ? "确认重命名" : "模拟重命名", action: confirmRename)
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                     .disabled(!result.isValid)
             }
         }

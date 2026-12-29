@@ -13,8 +13,8 @@ struct KeysGesturesView: View {
     // Center the compact form alongside the mouse, leaving longer forms scrollable.
     private var formHeight: CGFloat {
         switch button {
-        case .middle: showDesktopSpeed ? 398 : 318
-        case .right: 260
+        case .middle: showDesktopSpeed ? 438 : 358
+        case .right: 422
         case .left, .front, .back: 165
         }
     }
@@ -44,7 +44,7 @@ struct KeysGesturesView: View {
                 actionIDs: target.choices(in: appState.config),
                 currentActionID: target.actionID(in: appState.config),
                 customActions: appState.config.customActions,
-                allowShortcutRecording: true
+                unassignedTitle: target.unassignedTitle(in: appState.config)
             ) { id in
                 target.assign(id, to: appState)
             }
@@ -55,8 +55,7 @@ struct KeysGesturesView: View {
     }
 
     private func editableRow(_ target: MouseBindingTarget) -> some View {
-        let item = ActionCatalog.descriptor(for: target.actionID(in: appState.config),
-                                            customActions: appState.config.customActions)
+        let title = target.actionTitle(in: appState.config)
         return Button {
             editingGesture = target
         } label: {
@@ -64,7 +63,7 @@ struct KeysGesturesView: View {
                 Image(systemName: target.symbol).foregroundStyle(.secondary).frame(width: 18)
                 Text(target.gestureTitle).fixedSize()
                 Spacer(minLength: 4)
-                Text(item.title).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                Text(title).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
             }
             .frame(minHeight: 24)
@@ -72,9 +71,9 @@ struct KeysGesturesView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(target.gestureTitle)
-        .accessibilityValue(item.title)
-        .accessibilityHint("选择动作或录制快捷键")
-        .help("更改\(target.gestureTitle)动作，当前为\(item.title)")
+        .accessibilityValue(title)
+        .accessibilityHint("选择鼠标动作")
+        .help("更改\(target.gestureTitle)动作，当前为\(title)")
     }
 
     private var deviceName: String {
@@ -126,11 +125,19 @@ struct KeysGesturesView: View {
                     row("单击、长按和拖动", "cursorarrow.click", "系统默认")
                 case .right:
                     row("单击", "cursorarrow.click", "系统菜单")
-                    row("双击", "tray.and.arrow.down", appState.config.preferences.fileBasketEnabled ? "收集到中转站" : "中转站已停用")
-                    row("长按后拖动", "viewfinder", "截屏或录屏")
+                    Toggle("双击收集到中转站", isOn: appState.preference(\.doubleRightClickToCollect))
+                        .disabled(!appState.config.preferences.fileBasketEnabled)
+                    Toggle("长按后拖动框选", isOn: appState.preference(\.rightHoldCaptureEnabled))
+                    Picker("移动容差", selection: appState.preference(\.rightDragThreshold)) {
+                        Text("标准 · 5 点").tag(5)
+                        Text("较高 · 8 点").tag(8)
+                        Text("高 · 12 点").tag(12)
+                    }
+                    .help("提高容差可减少手指轻微移动时误触发拖动。此设置也会影响双击判定。")
                 case .middle:
                     editableRow(.middleClick)
                     editableRow(.middleHold)
+                    editableRow(.middleUp)
                     editableRow(.middleLeft)
                     editableRow(.middleRight)
                 case .front, .back:
@@ -145,10 +152,46 @@ struct KeysGesturesView: View {
                         Button("试用手势", systemImage: "play.circle") { showingGestureTest = true }
                             .buttonStyle(.borderless)
                             .help("模拟手势，不影响当前桌面")
+                            .disabled(button == .right && !appState.config.preferences.rightHoldCaptureEnabled)
                     }
                 }.padding(.bottom, 9)
             } footer: {
+                if button == .middle, binding.holdUp != "none" {
+                    if binding.hold == "panel" {
+                        Text("上滑动作只替换鼠标中键圆盘的顶部，触控板布局不变。")
+                    } else if binding.hold != "none" {
+                        Text("原地松开执行长按动作，上滑后松开只执行上滑动作。")
+                    }
+                }
                 if !showDesktopSpeed { relatedActions }
+            }
+            if button == .right {
+                Section("鼠标与触控板双指点按") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !appState.config.preferences.fileBasketEnabled {
+                            Text("中转站已停用。")
+                        } else if appState.config.preferences.doubleRightClickToCollect {
+                            Text("允许收集的位置会等待双击。")
+                        }
+                        Text("轻点右键打开系统菜单。")
+                    }
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("收集来源与侧键…") { appState.selectSection(.basket) }
+                        Button("应用规则…") { appState.selectSection(.rules) }
+                    }
+                    .buttonStyle(.link)
+                }
+                .font(.callout)
+            }
+            if appState.config.preferences.fileBasketEnabled,
+               appState.config.preferences.collectButton.button == button {
+                Section {
+                    Text("在已启用收集的来源中，单击此键优先收集到中转站。")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("查看收集设置…") { appState.selectSection(.basket) }
+                        .buttonStyle(.link)
+                }
             }
             if showDesktopSpeed {
                 Section {
@@ -179,10 +222,10 @@ struct KeysGesturesView: View {
                 Button("长按时长…") { appState.selectSection(.general) }
                 if binding != MacMouseConfiguration.default.binding(for: .middle) {
                     Button("恢复默认", action: appState.resetCurrentSection)
-                        .help("恢复中键的四项手势和桌面切换速度")
+                        .help("恢复中键的五项手势和桌面切换速度")
                 }
             case .right:
-                Button("中转站", systemImage: "tray") { appState.selectSection(.basket) }
+                Button("长按时长…") { appState.selectSection(.general) }
                 if appState.screenCaptureAllowed {
                     Button("截图设置", systemImage: "viewfinder") { appState.selectSection(.capture) }
                 } else {
@@ -292,6 +335,9 @@ struct GestureTestSheet: View {
         if binding.hold == "region" {
             return "原地按住 \(appState.config.preferences.holdDelayMs) 毫秒后拖动。试用不会截屏或改变剪贴板。"
         }
+        if button == .middle, binding.holdUp != "none" {
+            return "按住 \(testConfig.preferences.holdDelayMs) 毫秒后向上滑动。也可直接左右拖动。"
+        }
         if binding.drag == "spaces", binding.left == "prev", binding.right == "next" {
             return "左右拖动切换模拟桌面。拖回起点再松开可取消。"
         }
@@ -349,12 +395,11 @@ struct GestureTestSheet: View {
             HStack {
                 Spacer()
                 Button("完成") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
             }
         }
         .padding(22)
         .frame(width: 530)
-        .onExitCommand { dismiss() }
         .onDisappear { resetPreview() }
     }
 
@@ -450,6 +495,7 @@ struct GestureTestSheet: View {
         switch engine.state {
         case .idle, .passingThroughNativeDrag: badgeLabel = "系统默认"
         case .pressed: badgeLabel = "未分配"
+        case .holdingPanel, .middleHeld: badgeLabel = "已取消"
         case .suppressedAfterMove, .dragging(_, _, _, "dirs", _, _, _):
             badgeLabel = "已取消"
             activeStageAction = ""
@@ -458,7 +504,7 @@ struct GestureTestSheet: View {
         show(engine.handleMouseUp(button: button, at: point, config: testConfig,
                                   nowMs: ProcessInfo.processInfo.systemUptime * 1000))
         panOffset = .zero
-        statusLine = "模拟结果 · \(badgeLabel)"
+        statusLine = engine.lastReleaseWasHoldUp ? "长按后上滑 · \(badgeLabel)" : "模拟结果 · \(badgeLabel)"
     }
 
     private func resetPreview() {
@@ -500,6 +546,10 @@ struct GestureTestSheet: View {
                     guard pressed else { return }
                     show(engine.handleHoldTimerFired(token: token, config: testConfig))
                     if case .regionArmed = engine.state { statusLine = "现在拖动即可框选，直接松开仍是右键点按。" }
+                    if button == .middle, binding.holdUp != "none" {
+                        badgeLabel = "向上滑动"
+                        statusLine = "上滑后松开可试用「\(title(binding.holdUp))」。"
+                    }
                 }
             case .cancelHoldTimer:
                 holdTask?.cancel()
@@ -515,11 +565,19 @@ struct GestureTestSheet: View {
                 badgeLabel = "自由平移"
                 statusLine = "水平 \(Int(panOffset.width)) px，垂直 \(Int(panOffset.height)) px"
             case .openRadialPanel:
-                dismiss()
-                appState.presentedLiveRadialContext = appState.selectedContext
+                // A configured upward gesture needs the same press and release
+                // in this sheet, so don't dismiss it halfway through the drag.
+                if binding.holdUp == "none" {
+                    dismiss()
+                    appState.presentedLiveRadialContext = appState.selectedContext
+                }
+            case .updateRadialPanelHighlight(let index):
+                guard let layout = engine.activePanelLayout else { break }
+                let actions = layout.slots + layout.tools
+                badgeLabel = if let index, actions.indices.contains(index) { title(actions[index]) } else { "松开取消" }
             case .replayNativeClick, .beginNativeDrag:
                 badgeLabel = "系统默认"
-            case .passThrough, .consume, .closeRadialPanel, .updateRadialPanelHighlight:
+            case .passThrough, .consume, .closeRadialPanel:
                 break
             }
         }

@@ -25,6 +25,19 @@ final class RadialPresentationTests: XCTestCase {
         }
     }
 
+    func testEditorAllowsForFixedClipboardToolsAndFiveBrowserButtons() {
+        let toolCount = 2 + PanelLayout.maxWheelTools
+        XCTAssertTrue(RadialEditorLayout(width: 775, toolCount: toolCount).stacked)
+        XCTAssertFalse(RadialEditorLayout(width: 866, toolCount: toolCount).stacked)
+        for width in 580...980 {
+            let available = CGFloat(width)
+            let metrics = RadialEditorLayout(width: available, toolCount: toolCount)
+            let strip = CGFloat(toolCount) * RadialWheelMath.utilityWidth
+            let content = metrics.stacked ? strip : strip + RadialEditorLayout.inspectorWidth + metrics.gap
+            XCTAssertLessThanOrEqual(content + metrics.inset * 2, available)
+        }
+    }
+
     func testToolbarCentersAndCaptionsAgreeWithGestureEngineForEveryLayout() {
         let browser = MacMouseConfiguration.default.forBrowserWindow([
             BrowserTool("Notion Web Clipper"), BrowserTool("Obsidian Web Clipper")

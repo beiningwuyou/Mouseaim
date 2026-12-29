@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 @MainActor
@@ -6,6 +7,8 @@ final class RecordingControls: ObservableObject {
     enum Phase { case preparing, running, pausing, paused, moving, saving }
 
     @Published private(set) var phase = Phase.preparing
+    @Published var lowSpace = false
+    var stoppedForSpace = false
     private var started: TimeInterval?
     private var captured: TimeInterval = 0
     var togglePause: (() -> Void)?
@@ -21,7 +24,7 @@ final class RecordingControls: ObservableObject {
 
     func set(_ newPhase: Phase, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         if let started { captured += max(0, now - started) }
-        if newPhase == .preparing { captured = 0 }
+        if newPhase == .preparing { captured = 0; lowSpace = false; stoppedForSpace = false }
         started = newPhase == .running ? now : nil
         phase = newPhase
         onChange?()
@@ -50,12 +53,24 @@ struct RecordingBar: View {
                 Divider().frame(height: 17)
             }
             HStack(spacing: 7) {
-                Circle().fill(controls.phase == .running ? Color.red : .orange)
-                    .frame(width: 8, height: 8)
-                TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-                    Text(controls.time()).monospacedDigit().font(.body.weight(.semibold))
-                        .frame(minWidth: 45, alignment: .leading)
-                        .accessibilityLabel("录制时长 \(controls.time())")
+                if controls.lowSpace {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        .accessibilityLabel("存档空间不足")
+                        .help("存档空间不足，空间过低时将自动停止并尝试保存。")
+                } else {
+                    Circle().fill(controls.phase == .running ? Color.red : .orange)
+                        .frame(width: 8, height: 8)
+                }
+                if controls.phase == .running {
+                    TimelineView(.periodic(from: .now, by: 0.25)) { timeline in
+                        if controls.lowSpace && Int(timeline.date.timeIntervalSinceReferenceDate) % 4 < 2 {
+                            Text("空间不足").foregroundStyle(.orange).font(.callout)
+                        } else {
+                            elapsedTime
+                        }
+                    }
+                } else {
+                    elapsedTime
                 }
             }
             Divider().frame(height: 17)
@@ -102,6 +117,13 @@ struct RecordingBar: View {
         .frame(width: Self.size.width, height: Self.size.height)
         .fixedSize()
     }
+
+    private var elapsedTime: some View {
+        let text = controls.time()
+        return Text(text).monospacedDigit().font(.body.weight(.semibold))
+            .frame(minWidth: 45, alignment: .leading)
+            .accessibilityLabel("录制时长 \(text)")
+    }
 }
 
 /// A non-activating panel can move under the pointer. Track absolute screen
@@ -116,8 +138,8 @@ struct RecordingMoveHandle: NSViewRepresentable {
     final class Handle: NSView {
         private weak var controls: RecordingControls?
         private var origin: CGPoint?
+        private var lastDelta: CGSize?
         private var dragging = false
-        let escape = EscapeKeyMonitor()
 
         init(controls: RecordingControls) {
             self.controls = controls
@@ -142,13 +164,14 @@ struct RecordingMoveHandle: NSViewRepresentable {
                 guard hypot(delta.width, delta.height) >= 2 else { return }
                 guard controls?.beginMove?() == true else { self.origin = nil; return }
                 dragging = true
-                escape.start(globally: window?.isVisible == true) { [weak self] in
-                    self?.finish(cancelled: true)
-                }
+                NSCursor.closedHand.set()
             }
-            NSCursor.closedHand.set()
+            guard lastDelta != delta else { return }
+            lastDelta = delta
             controls?.moveBy?(delta)
         }
+
+        override func rightMouseDown(with event: NSEvent) { finish(cancelled: true) }
 
         override func mouseUp(with event: NSEvent) {
             if dragging { mouseDragged(with: event) }
@@ -157,9 +180,9 @@ struct RecordingMoveHandle: NSViewRepresentable {
 
         func finish(cancelled: Bool) {
             origin = nil
+            lastDelta = nil
             guard dragging else { return }
             dragging = false
-            escape.stop()
             NSCursor.arrow.set()
             controls?.endMove?(cancelled)
         }
@@ -168,27 +191,59 @@ struct RecordingMoveHandle: NSViewRepresentable {
 
 /// This panel is click-through everywhere, including outside the selection.
 final class RecordingMask: NSView {
+    private let surface = CALayer()
+    private let top = CALayer(), bottom = CALayer(), left = CALayer(), right = CALayer()
+    private let outline = CALayer()
+
     var area: CGRect {
-        didSet {
-            if area != oldValue { setNeedsDisplay(oldValue.union(area).insetBy(dx: -2, dy: -2)) }
-        }
+        didSet { if area != oldValue { moveLayers() } }
     }
+
     init(size: CGSize, area: CGRect) {
         self.area = area
         super.init(frame: CGRect(origin: .zero, size: size))
+        surface.frame = bounds
+        surface.masksToBounds = true
+        let dim = NSColor.black.withAlphaComponent(0.34).cgColor
+        for shade in [top, bottom, left, right] {
+            shade.backgroundColor = dim
+            surface.addSublayer(shade)
+        }
+        outline.borderColor = NSColor.white.withAlphaComponent(0.82).cgColor
+        outline.borderWidth = 1
+        surface.addSublayer(outline)
+        moveLayers()
     }
 
     required init?(coder: NSCoder) { nil }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        guard newWindow != nil, layer !== surface else { return }
+        // Install the hosted layer before enabling layer backing. The compositor
+        // can then move solid rectangles without repainting a display-sized image.
+        layer = surface
+        wantsLayer = true
+    }
+
+    private func moveLayers() {
+        // Keep all four strips disjoint and the entire one-point border outside
+        // the crop. Some displays omit this click-through panel from exclusion.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bottom.frame = CGRect(x: 0, y: 0, width: bounds.width, height: area.minY)
+        top.frame = CGRect(x: 0, y: area.maxY, width: bounds.width, height: bounds.height - area.maxY)
+        left.frame = CGRect(x: 0, y: area.minY, width: area.minX, height: area.height)
+        right.frame = CGRect(x: area.maxX, y: area.minY, width: bounds.width - area.maxX, height: area.height)
+        outline.frame = area.insetBy(dx: -outline.borderWidth, dy: -outline.borderWidth)
+        CATransaction.commit()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSGraphicsContext.current?.cgContext.clear(dirtyRect)
-        let dim = NSBezierPath(rect: bounds)
-        dim.appendRect(area)
-        dim.windingRule = .evenOdd
-        NSColor.black.withAlphaComponent(0.34).setFill()
-        dim.fill()
-        NSColor.white.withAlphaComponent(0.82).setStroke()
-        NSBezierPath(rect: area.insetBy(dx: -0.5, dy: -0.5)).stroke()
+        // Standalone bitmap snapshots use the same geometry as the live panel.
+        guard layer !== surface, let context = NSGraphicsContext.current?.cgContext else { return }
+        context.clear(dirtyRect)
+        surface.render(in: context)
     }
 }
 
@@ -251,31 +306,32 @@ final class RecordingOverlay {
     }
 
     func preview(_ move: RecordingMove) {
-        guard let mask, let frame = mask.window?.frame, let bar else { return }
         let dx = move.target.minX - move.origin.minX
         let dy = move.origin.minY - move.target.minY
-        selection = dragStart.offsetBy(dx: dx, dy: dy)
+        let target = dragStart.offsetBy(dx: dx, dy: dy)
+        guard move.released || target != selection,
+              let mask, let frame = mask.window?.frame, let bar else { return }
+        selection = target
         mask.area = selection.offsetBy(dx: -frame.minX, dy: -frame.minY)
         var next = barStart.offsetBy(dx: dx, dy: dy)
         if move.released && move.target == move.origin {
-            mask.displayIfNeeded()
-            bar.setFrameOrigin(barStart.origin)
-            return
-        }
-        next.origin.x = min(max(visible.minX, next.minX), visible.maxX - next.width)
-        next.origin.y = min(max(visible.minY, next.minY), visible.maxY - next.height)
-        if move.released {
+            next = barStart
+        } else {
+            next.origin.x = min(max(visible.minX, next.minX), visible.maxX - next.width)
+            next.origin.y = min(max(visible.minY, next.minY), visible.maxY - next.height)
             // At an edge the handle can overlap the crop. Snap back outside
             // on release, without jumping away from the pointer mid-drag.
-            if next.intersects(selection) {
+            if move.released && next.intersects(selection) {
                 next = Self.position(area: selection, size: next.size, visible: visible)
             }
-            mask.displayIfNeeded()
         }
-        bar.setFrameOrigin(next.origin)
-        if move.released && !bar.isMovableByWindowBackground && selection.intersects(bar.frame) {
+        if next.origin != bar.frame.origin { bar.setFrameOrigin(next.origin) }
+        guard move.released else { return }
+        if !bar.isMovableByWindowBackground && selection.intersects(bar.frame) {
             bar.orderOut(nil)
         }
+        // Submit the final hole (including a cancelled drag) before capture resumes.
+        CATransaction.flush()
     }
 
     /// A click-through mask may not be enumerated by the compositor. It

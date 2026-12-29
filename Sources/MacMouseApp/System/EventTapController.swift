@@ -20,6 +20,10 @@ struct UncheckedCGEventBox: @unchecked Sendable {
 public final class EventTapController {
     public private(set) var status: EventTapStatus = .inactive(reason: "未启动")
     public var onStatusChanged: ((EventTapStatus) -> Void)?
+    // Installed only while the input diagnostic window is open. No keyboard events.
+    var onInputSignal: ((CGEventType, CGEvent) -> Void)?
+    var onRecognizedInput: ((String, String) -> Void)?
+    var passToPractice: ((CGEventType, CGEvent) -> Bool)?
     var onFinderActionRequested: ((String, QuickActionOrigin?) -> Void)?
     var onPanelOpened: (() -> Void)?
     var onBasketDrag: (() -> Void)?
@@ -28,6 +32,7 @@ public final class EventTapController {
     var containsBasket: ((CGPoint) -> Bool)?
     var containsRecordingBar: ((CGPoint) -> Bool)?
     private let basketClick = BasketRightClick()
+    private var shortcutPress: BasketRightClick.ShortcutPress?
     private var nativePressID: UInt64 = 0
     private var dragGeneration: Int?
     private var basketGesture: BasketDragGesture?
@@ -68,7 +73,6 @@ public final class EventTapController {
         set { regionCapture.onFeedback = newValue }
     }
     var hasScreenAccess = false
-    private let escapeTap = EscapeKeyMonitor()
     private var trackingOfferClick = false
     private var secondarySource: SecondaryClickSource = .native
     private var unapprovedPress: (point: CGPoint, time: TimeInterval)?
@@ -105,12 +109,8 @@ public final class EventTapController {
             SystemActionExecutor.replayNativeMouseClick(button: .right, at: point)
         }
         basketClick.onCollect = { [weak self] target in
-            // Never read a selection, launch a permission prompt or encode pixels inside the event tap.
-            Task { @MainActor in
-                guard let self, self.secondaryClickIsLive, self.currentConfig.monitorsBasketClicks,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else { return }
-                self.onBasketCollect?(target)
-            }
+            guard let self else { return }
+            self.dispatchCollection(target, gesture: self.secondarySource == .trackpad ? "双指连按两次" : "双击右键")
         }
         if allowTapStart {
             startObservingAppSwitch()
@@ -156,7 +156,13 @@ public final class EventTapController {
             || config.usesAppPanels != currentConfig.usesAppPanels || config.sharedTools != currentConfig.sharedTools
             || config.browserTools != currentConfig.browserTools || config.browserShortcuts != currentConfig.browserShortcuts
             || config.customActions != currentConfig.customActions
-            || config.preferences.holdDelayMs != currentConfig.preferences.holdDelayMs {
+            || config.preferences.holdDelayMs != currentConfig.preferences.holdDelayMs
+            || config.preferences.trackpadHoldDelayMs != currentConfig.preferences.trackpadHoldDelayMs
+            || config.preferences.rightHoldCaptureEnabled != currentConfig.preferences.rightHoldCaptureEnabled
+            || config.preferences.rightDragThreshold != currentConfig.preferences.rightDragThreshold
+            || config.preferences.doubleRightClickToCollect != currentConfig.preferences.doubleRightClickToCollect
+            || config.preferences.collectButton != currentConfig.preferences.collectButton
+            || config.preferences.collectionSources != currentConfig.preferences.collectionSources {
             resetInFlightInteraction()
         }
         let needsMaskRebuild = (config.binding(for: .left).isPureNative != currentConfig.binding(for: .left).isPureNative)
@@ -257,6 +263,7 @@ public final class EventTapController {
             let owner = Unmanaged<EventTapController>.fromOpaque(info).takeUnretainedValue()
             let box = UncheckedCGEventBox(event: event)
             MainActor.assumeIsolated {
+                owner.onInputSignal?(type, box.event)
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     owner.interruptTrackpadGesture()
                     Task { @MainActor [weak owner] in owner?.reconcileTapLifecycle() }
@@ -303,6 +310,7 @@ public final class EventTapController {
         inputs = InputListeners()
         trackpad = TrackpadPanelPress()
         trackingOfferClick = false
+        shortcutPress = nil
         basketTrigger = nil
         basketGesture = nil
         nativePressID &+= 1
@@ -323,14 +331,16 @@ public final class EventTapController {
         deferredPrimary = nil
         unapprovedPress = nil
         secondarySource = .native
+        shortcutPress?.cancelled = true
         basketClick.cancel()
         pressOrigin = nil
         browserScan?.cancel()
         browserConfig = nil
         cancelAllTimers()
-        escapeTap.stop()
         _ = applyOutputs(gestureEngine.reset())
-        if regionCapture.isPresented { regionCapture.cancel() }
+        // The overlay closes before the compositor delivers the new frame.
+        // Don't copy a newly activated application during that interval.
+        if regionCapture.isPresented || regionCapture.capturingGesture { regionCapture.cancel() }
         desktopSwipe.cancel()
         dragTracker = nil
         pinnedOrigin = nil
@@ -410,26 +420,72 @@ public final class EventTapController {
                                         appName: front?.localizedName)?.gestureEnabled != false else { return false }
         basketGesture = nil
         if sidePress { basketTrigger = prefs.basketDragButton.button }
+        onRecognizedInput?(sidePress ? "拖动文件并按侧键" : "左右摇晃文件", "显示中转站")
         Task { @MainActor [weak self] in self?.onBasketDrag?() }
         return sidePress
     }
 
-    private func basketTarget(for event: CGEvent, front: NSRunningApplication?) -> BasketRightClick.Target? {
+    private func basketTarget(for event: CGEvent, front: NSRunningApplication?, shortcut: Bool = false) -> BasketRightClick.Target? {
         guard currentConfig.monitorsBasketClicks, let front, case .idle = gestureEngine.state,
-              event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty,
-              currentConfig.resolveRule(bundleIdentifier: front.bundleIdentifier, appName: front.localizedName)?.gestureEnabled != false
+              event.flags.intersection(BasketRightClick.ShortcutPress.modifiers).isEmpty
         else { return nil }
+        let rule = currentConfig.resolvedRule(for: .init(bundleIdentifier: front.bundleIdentifier, appName: front.localizedName))
+        guard rule.gestureEnabled, shortcut || rule.doubleRightClickToCollect else { return nil }
+        let sources = currentConfig.preferences.collectionSources
         let point = RegionCapture.appKitPoint(event.location)
         guard containsBasket?(point) != true else { return nil }
         let window = Int(event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent))
         if let ids = pinsAtPoint?(point, window) {
+            guard sources.contains(.pins) else { return nil }
             return .init(source: .pins(ids), pid: front.processIdentifier, window: window)
         }
         let pid = event.getIntegerValueField(.eventTargetUnixProcessID)
         guard let source = BasketRightClick.Source(app: front.bundleIdentifier),
               pid <= 0 || pid == front.processIdentifier,
-              !regionCapture.containsRecordingOffer(event.location) else { return nil }
+              !regionCapture.containsRecordingOffer(event.location),
+              source.allowed(in: sources, finderLayer: {
+                  guard let id = CGWindowID(exactly: window), id != kCGNullWindowID,
+                        let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [NSDictionary])?.first,
+                        info[kCGWindowOwnerPID] as? pid_t == front.processIdentifier else { return nil }
+                  return info[kCGWindowLayer] as? Int
+              }) else { return nil }
         return .init(source: source, pid: front.processIdentifier, window: window)
+    }
+
+    private func dispatchCollection(_ target: BasketRightClick.Target, gesture: @autoclosure () -> String) {
+        onRecognizedInput?(gesture(), "收集到中转站")
+        // Never read a selection, launch a permission prompt or encode pixels inside the event tap.
+        Task { @MainActor [weak self] in
+            guard let self, self.secondaryClickIsLive, self.currentConfig.monitorsBasketClicks,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else { return }
+            self.onBasketCollect?(target)
+        }
+    }
+
+    private func finishShortcutIfNeeded(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        guard let press = shortcutPress else { return false }
+        switch type {
+        case .otherMouseDragged, .mouseMoved:
+            shortcutPress?.moved(to: event.location)
+            return type != .mouseMoved && resolveButton(type: type, event: event) == press.button
+        case .otherMouseUp:
+            guard resolveButton(type: type, event: event) == press.button else { return false }
+            shortcutPress = nil
+            if let target = press.finish(at: event.location, time: ProcessInfo.processInfo.systemUptime,
+                keyCount: CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown),
+                pid: NSWorkspace.shared.frontmostApplication?.processIdentifier, flags: event.flags,
+                preferences: currentConfig.preferences) {
+                dispatchCollection(target, gesture: press.button.title)
+            }
+            return true
+        case .rightMouseDown, .otherMouseDown, .leftMouseDown:
+            if resolveButton(type: type, event: event) == press.button { shortcutPress = nil }
+            else { shortcutPress?.cancelled = true }
+        case .scrollWheel:
+            if event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0 { shortcutPress?.cancelled = true }
+        default: break
+        }
+        return false
     }
 
     private func observeTrackpad(_ event: NSEvent) {
@@ -461,7 +517,8 @@ public final class EventTapController {
         let context = AppExecutionContext(bundleIdentifier: front.bundleIdentifier, appName: front.localizedName)
         let point = Point2D(x: down.location.x, y: down.location.y)
         let outputs = gestureEngine.handleMouseDown(button: .middle, at: point,
-            nowMs: ProcessInfo.processInfo.systemUptime * 1000, config: currentConfig.forTrackpadPanel, appContext: context)
+            nowMs: ProcessInfo.processInfo.systemUptime * 1000, config: currentConfig.forTrackpadPanel,
+            appContext: context, trackpadInput: true)
         guard case .pressed(.middle, _, _, let token?, let panelContext, _) = gestureEngine.state else {
             trackpad.invalidate()
             return
@@ -480,7 +537,6 @@ public final class EventTapController {
         if deferredPrimary == nil { pressOrigin = nil }
         pinnedOrigin = nil
         pinnedTracker = nil
-        escapeTap.stop()
     }
 
     private func cancelTrackpadPanel() {
@@ -594,6 +650,7 @@ public final class EventTapController {
 
     private func handleTapEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            onInputSignal?(type, event)
             resetInFlightInteraction()
             // Rebuild after the callback returns. Revocation, device gating and
             // timeouts all go through the same live-status checks as manual refresh.
@@ -611,7 +668,16 @@ public final class EventTapController {
         if subtype == Int64(CGEventMouseSubtype.tabletPoint.rawValue) || subtype == Int64(CGEventMouseSubtype.tabletProximity.rawValue) {
             return Unmanaged.passUnretained(event)
         }
+        onInputSignal?(type, event)
+        if passToPractice?(type, event) == true { return Unmanaged.passUnretained(event) }
+        if finishShortcutIfNeeded(type, event) { return nil }
 
+        // Native drags can arrive at the mouse's full polling rate. No
+        // recognizer needs motion between down and up in this state.
+        if type == .leftMouseDragged, trackpad.phase == .idle, deferredPrimary == nil,
+           basketGesture == nil, currentConfig.binding(for: .left).isPureNative {
+            return Unmanaged.passUnretained(event)
+        }
         if inputs.trackpad {
             if handleTrackpadButton(proxy: proxy, type: type, event: event) { return nil }
             // Do not route pointer motion to the real mouse a second time. Its
@@ -625,6 +691,11 @@ public final class EventTapController {
             basketClick.cancel()
         }
         guard inputs.routesToMouseEngine(type) else { return Unmanaged.passUnretained(event) }
+        // Continuous scrolling is always native. Avoid a foreground app lookup
+        // for each sample, after settling trackpad and basket click sequences.
+        if type == .scrollWheel, event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
+            return Unmanaged.passUnretained(event)
+        }
         if type == .rightMouseDown { gestureEngine.beginSecondarySequence() }
         if type == .otherMouseDragged, resolveButton(type: type, event: event) == nil {
             return Unmanaged.passUnretained(event)
@@ -672,9 +743,7 @@ public final class EventTapController {
         if type == .rightMouseDown {
             let recentPair = trackpad.secondaryContact.recentlyPressed(at: ProcessInfo.processInfo.systemUptime)
             secondarySource = inputs.secondarySource(for: event, recentPair: recentPair)
-            if case .idle = gestureEngine.state,
-               containsBasket?(RegionCapture.appKitPoint(event.location)) == true ||
-               !event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty {
+            if case .idle = gestureEngine.state, containsBasket?(RegionCapture.appKitPoint(event.location)) == true {
                 secondarySource = .native
             }
             if secondarySource == .native {
@@ -687,20 +756,43 @@ public final class EventTapController {
         let right = currentConfig.binding(for: .right)
         let front = NSWorkspace.shared.frontmostApplication
         let appContext = AppExecutionContext(bundleIdentifier: front?.bundleIdentifier, appName: front?.localizedName)
+        if type == .otherMouseDown, case .idle = gestureEngine.state,
+           shortcutPress == nil, let button = resolveButton(type: type, event: event),
+           BasketRightClick.ShortcutPress.matches(button, flags: event.flags, preferences: currentConfig.preferences),
+           !CGEventSource.buttonState(.combinedSessionState, button: .left),
+           let hit = basketTarget(for: event, front: front, shortcut: true) {
+            basketClick.cancel()
+            shortcutPress = .init(button: button, target: hit, point: event.location, time: ProcessInfo.processInfo.systemUptime,
+                                  keyCount: CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown))
+            return nil
+        }
+        // Keep the entire native sequence, even if the modifier is released before mouse-up.
+        if type == .rightMouseDown, case .idle = gestureEngine.state,
+           !event.flags.intersection(BasketRightClick.ShortcutPress.modifiers).isEmpty {
+            basketClick.cancel()
+            secondarySource = .native
+            return Unmanaged.passUnretained(event)
+        }
         let target = type == .rightMouseDown ? basketTarget(for: event, front: front) : nil
         if type == .rightMouseDown {
-            unapprovedPress = secondarySource == .trackpad && !hasScreenAccess && currentConfig.gestureContext(for: appContext) != nil
+            let canCapture = currentConfig.resolvedRule(for: appContext).rightHoldCaptureEnabled
+            unapprovedPress = secondarySource == .trackpad && !hasScreenAccess && canCapture
                 ? (event.location, ProcessInfo.processInfo.systemUptime) : nil
+            if !canCapture, target == nil, case .idle = gestureEngine.state {
+                basketClick.cancel()
+                secondarySource = .native
+                return Unmanaged.passUnretained(event)
+            }
             basketClick.start(target, at: .init(x: event.location.x, y: event.location.y),
                               time: ProcessInfo.processInfo.systemUptime, interval: NSEvent.doubleClickInterval,
                               keyCount: CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown),
-                              input: secondarySource)
+                              input: secondarySource, tolerance: Double(currentConfig.preferences.rightDragThreshold))
         } else if type == .rightMouseUp, let press = unapprovedPress {
             unapprovedPress = nil
             // Keep native clicks and basket collection available. Only explain
             // the missing permission after an attempted stationary hold.
-            if ProcessInfo.processInfo.systemUptime - press.time >= Double(currentConfig.preferences.holdDelayMs) / 1000,
-               hypot(press.point.x - event.location.x, press.point.y - event.location.y) < 5 {
+            if ProcessInfo.processInfo.systemUptime - press.time >= Double(currentConfig.preferences.trackpadHoldDelayMs) / 1000,
+               hypot(press.point.x - event.location.x, press.point.y - event.location.y) < Double(currentConfig.preferences.rightDragThreshold) {
                 Task { @MainActor [weak self] in
                     guard let self, self.secondaryClickIsLive, !self.hasScreenAccess else { return }
                     self.onCaptureFeedback?("双指长按框选需要截屏权限。请在 Mouseaim「通用」中允许截屏与录屏。")
@@ -727,11 +819,16 @@ public final class EventTapController {
 
         switch type {
         case .scrollWheel:
-            let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            // PinCanvas handles the real wheel event. Do not smooth or re-post
+            // it later, when the pointer might already be over another image.
+            if let pinsAtPoint, pinsAtPoint(RegionCapture.appKitPoint(event.location),
+                Int(event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent))) != nil {
+                return Unmanaged.passUnretained(event)
+            }
             let deltaY = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
             let deltaX = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
             let decision = scrollEngine.ingest(
-                ScrollInput(deltaY: deltaY, deltaX: deltaX, isContinuous: isContinuous),
+                ScrollInput(deltaY: deltaY, deltaX: deltaX, isContinuous: false),
                 config: currentConfig,
                 appContext: appContext
             )
@@ -759,7 +856,8 @@ public final class EventTapController {
                 config: currentConfig,
                 appContext: appContext,
                 trackNativeClick: target != nil,
-                allowRegion: hasScreenAccess
+                allowRegion: hasScreenAccess,
+                trackpadInput: button == .right && secondarySource == .trackpad
             )
             if case .pressed(let active, _, _, _, _, _) = gestureEngine.state, active == button {
                 browserScan?.cancel()
@@ -816,7 +914,7 @@ public final class EventTapController {
             // Keep the real pointer moving over the tools. The underlying
             // application should never receive a drag without its mouseDown.
             switch gestureEngine.state {
-            case .holdingPanel, .regionArmed, .selectingRegion:
+            case .holdingPanel, .middleHeld, .regionArmed, .selectingRegion:
                 if consumed {
                     event.type = .mouseMoved
                     return Unmanaged.passUnretained(event)
@@ -831,15 +929,15 @@ public final class EventTapController {
             }
             let loc = event.location
             let absolute = Point2D(x: loc.x, y: loc.y)
-            if button == .right { escapeTap.stop() }
             let before = gestureEngine.state
+            let release = (absolute == pinnedOrigin ? pinnedTracker?.release(location: absolute) : nil)
+                ?? dragTracker?.release(location: absolute) ?? absolute
             var outputs = gestureEngine.handleMouseUp(
                 button: button,
-                at: (absolute == pinnedOrigin ? pinnedTracker?.release(location: absolute) : nil)
-                    ?? dragTracker?.release(location: absolute) ?? absolute,
+                at: release,
                 config: browserConfig ?? currentConfig,
                 appContext: appContext,
-                hasSnappedWindow: button == .right && regionCapture.hasSnappedWindow,
+                hasSnappedWindow: button == .right && regionCapture.retainsSnap(at: CGPoint(x: release.x, y: release.y)),
                 nowMs: ProcessInfo.processInfo.systemUptime * 1000
             )
             if button == .right {
@@ -852,7 +950,7 @@ public final class EventTapController {
                 pinnedTracker = nil
                 pinnedOrigin = nil
             }
-            let consumed = applyOutputs(outputs)
+            let consumed = applyOutputs(outputs, gestureState: before)
             if case .idle = gestureEngine.state {
                 pressOrigin = nil
                 browserScan?.cancel()
@@ -866,7 +964,8 @@ public final class EventTapController {
     }
 
     @discardableResult
-    private func applyOutputs(_ outputs: [GestureEngineOutput], originHint: Point2D? = nil) -> Bool {
+    private func applyOutputs(_ outputs: [GestureEngineOutput], originHint: Point2D? = nil,
+                              gestureState: MouseGestureEngine.State? = nil) -> Bool {
         var shouldConsume = false
         for output in outputs {
             switch output {
@@ -881,7 +980,8 @@ public final class EventTapController {
                         guard let self else { return }
                         self.activeHoldTimers.removeValue(forKey: token)
                         let visibleBounds = RadialPanelOverlayController.visibleCGBounds(for: origin)
-                        guard case .pressed(_, _, _, token, _, _) = self.gestureEngine.state else { return }
+                        let before = self.gestureEngine.state
+                        guard case .pressed(_, _, _, token, _, _) = before else { return }
                         var config = self.browserConfig ?? self.currentConfig
                         if self.deferredPrimary != nil {
                             guard self.trackpadIsLive else {
@@ -896,7 +996,6 @@ public final class EventTapController {
                             }
                             config = config.forTrackpadPanel
                             self.deferredPrimary = nil
-                            self.installEscapeTap()
                         }
                         let firedOutputs = self.gestureEngine.handleHoldTimerFired(
                             token: token,
@@ -905,15 +1004,14 @@ public final class EventTapController {
                             trackpadSecondary: self.secondarySource == .trackpad
                         )
                         switch self.gestureEngine.state {
-                        case .regionArmed, .selectingRegion, .holdingPanel:
+                        case .regionArmed, .selectingRegion, .holdingPanel, .middleHeld:
                             self.dragTracker = nil
                             self.pinnedOrigin = origin
                             self.pinnedTracker = DesktopDragTracker(origin: origin)
-                            if case .regionArmed = self.gestureEngine.state { self.installEscapeTap() }
                         default:
                             if !firedOutputs.isEmpty { self.dragTracker = nil }
                         }
-                        _ = self.applyOutputs(firedOutputs)
+                        _ = self.applyOutputs(firedOutputs, gestureState: before)
                     }
                 }
                 activeHoldTimers[token] = item
@@ -921,6 +1019,25 @@ public final class EventTapController {
             case .cancelHoldTimer(let token):
                 activeHoldTimers.removeValue(forKey: token)?.cancel()
             case .executeAction(let actionID, _):
+                if let onRecognizedInput {
+                    let gesture: String
+                    switch gestureState {
+                    case .pressed(let button, _, _, _, _, _):
+                        if case .holdFired = gestureEngine.state { gesture = button.title + "长按" }
+                        else { gesture = button.title + "单击" }
+                    case .dragging(_, _, _, _, let direction, _, _):
+                        gesture = direction == .left ? "中键左拖" : "中键右拖"
+                    case .middleHeld:
+                        gesture = gestureEngine.lastReleaseWasHoldUp ? "中键长按后上滑" : "中键长按"
+                    case .holdingPanel where gestureEngine.lastReleaseWasHoldUp:
+                        gesture = "中键长按后上滑"
+                    default: gesture = "快捷面板"
+                    }
+                    // Custom action names, shortcut text and extension labels may contain private data.
+                    let title = ActionCatalog.builtInByID[actionID]?.title
+                        ?? configSnapshotLabel(for: actionID)
+                    onRecognizedInput(gesture, title)
+                }
                 let configSnapshot = currentConfig
                 let finderHandler = onFinderActionRequested
                 let origin = pressOrigin
@@ -940,27 +1057,34 @@ public final class EventTapController {
             case .panDelta(let dx, let dy):
                 SystemActionExecutor.postSmoothScrollDelta(deltaY: dy * 1.4, deltaX: dx * 1.4)
             case .spaceSwipe(let phase, let displacement):
+                if phase == .began, let onRecognizedInput {
+                    let id = displacement < 0 ? "prev" : "next"
+                    let left = currentConfig.binding(for: .middle).left == id
+                    onRecognizedInput(left ? "中键左拖" : "中键右拖", ActionCatalog.builtInByID[id]?.title ?? "切换桌面")
+                }
                 if let action = desktopSwipe.handle(phase, displacement: -displacement) {
                     SystemActionExecutor.execute(actionID: action, config: currentConfig, onFinderAction: nil)
                 }
             case .beginCapture(let point):
-                regionCapture.begin(at: CGPoint(x: point.x, y: point.y), trackpad: secondarySource == .trackpad)
-                installEscapeTap()
+                onRecognizedInput?(secondarySource == .trackpad ? "双指长按" : "右键长按后拖动", "框选截屏")
+                regionCapture.begin(at: CGPoint(x: point.x, y: point.y), trackpad: secondarySource == .trackpad,
+                                    immediate: currentConfig.preferences.copyScreenshotImmediately)
             case .continueCaptureWithPrimary:
                 regionCapture.continueWithPrimaryButton()
             case .setRecordingIntent(let recording):
+                onRecognizedInput?("框选时点中键", recording ? "区域录屏" : "框选截屏")
                 regionCapture.setRecordingIntent(recording)
             case .updateCapture(let point):
                 regionCapture.update(to: CGPoint(x: point.x, y: point.y))
             case .finishCapture(let point):
-                escapeTap.stop()
-                regionCapture.finish(at: CGPoint(x: point.x, y: point.y),
-                                     immediately: currentConfig.preferences.copyScreenshotImmediately)
+                regionCapture.finish(at: CGPoint(x: point.x, y: point.y))
             case .cancelCapture:
-                escapeTap.stop()
                 regionCapture.cancel()
             case .openRadialPanel(let center, let context):
-                radialOverlay.show(centeredAt: center, context: context, config: browserConfig ?? currentConfig)
+                guard let layout = gestureEngine.activePanelLayout else { continue }
+                onRecognizedInput?(trackpad.phase == .panel ? "三指长按" : "中键长按", "快捷面板")
+                radialOverlay.show(centeredAt: center, context: context, layout: layout,
+                                   customActions: currentConfig.customActions)
                 onPanelOpened?()
             case .updateRadialPanelHighlight(let slotIndex):
                 radialOverlay.updateHighlight(slotIndex)
@@ -971,15 +1095,10 @@ public final class EventTapController {
         return shouldConsume
     }
 
-    private func installEscapeTap() {
-        escapeTap.start { [weak self] in
-            guard let self else { return }
-            if trackpad.phase == .panel {
-                cancelTrackpadPanel()
-            } else {
-                applyOutputs(gestureEngine.cancelCapture())
-            }
-        }
+    private func configSnapshotLabel(for id: String) -> String {
+        if id.hasPrefix("kbd-") { return "已停用" }
+        if BrowserTool(id: id) != nil { return "浏览器扩展" }
+        return currentConfig.customActions[id]?.type.rawValue ?? "自定义动作"
     }
 
     private func ensureScrollTimerRunning() {

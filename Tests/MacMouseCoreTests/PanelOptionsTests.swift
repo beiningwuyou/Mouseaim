@@ -13,13 +13,17 @@ final class PanelOptionsTests: XCTestCase {
         try JSONDecoder().decode(MacMouseConfiguration.self, from: JSONEncoder().encode(config))
     }
 
-    func testSharedWheelAndOnlyBrowsersHaveAdditionalTools() throws {
+    func testSharedWheelKeepsTenSectorsAndPutsPointerActionsBeforeBrowserTools() throws {
         let expected = [
-            "organize", "quickSkills", "ai", "commands", "fullScreenshot", "fullRecord",
+            "organize", "quickSkills", "phrases", "commands", "fullScreenshot", "fullRecord",
             "pageOCR", "translateArea", "translateObject", "clipboard"
         ]
         XCTAssertEqual(ActionCatalog.dailyToolIDs, expected)
-        for id in expected {
+        XCTAssertEqual(ActionCatalog.pointerTools, ["pinClipboard", "paste"])
+        XCTAssertEqual(Set(ActionCatalog.sharedToolChoices).count, ActionCatalog.sharedToolChoices.count)
+        XCTAssertTrue(ActionCatalog.sharedToolChoices.contains("ai"))
+        XCTAssertEqual(ActionCatalog.builtInByID["phrases"]?.shortTitle, "常用 Prompt")
+        for id in expected + ActionCatalog.pointerTools {
             XCTAssertNotNil(ActionCatalog.builtInByID[id])
             XCTAssertTrue(ActionCatalog.quickToolIDs.contains(id))
         }
@@ -31,8 +35,49 @@ final class PanelOptionsTests: XCTestCase {
             let layout = loaded.panelLayout(for: context)
             XCTAssertTrue(layout.hasWheel)
             XCTAssertEqual(layout.slots, expected)
-            XCTAssertEqual(layout.tools, context == .browser ? MacMouseConfiguration.browserDefaults : [])
+            XCTAssertEqual(layout.tools, ["pinClipboard", "paste"] + (context == .browser ? MacMouseConfiguration.browserDefaults : []))
         }
+    }
+
+    func testPointerActionsAppearOnceAndRespectEmptyLayoutsAndMiddleOverrides() throws {
+        var config = MacMouseConfiguration.default
+        config.sharedTools = ["pinClipboard", "clipboard", "pinClipboard"]
+        config = try roundTrip(config)
+        XCTAssertEqual(config.sharedTools, ["pinClipboard", "clipboard"])
+        XCTAssertEqual(config.panelLayout(for: .finder).tools, ["paste"])
+        XCTAssertEqual(config.panelLayout(for: .browser).tools, ["paste"] + MacMouseConfiguration.browserDefaults)
+
+        config.keys[.middle]?.holdUp = "paste"
+        let mouse = config.middleHoldLayout(for: .finder)
+        XCTAssertEqual(mouse.slots.first, "paste")
+        XCTAssertEqual(mouse.tools, ["pinClipboard"])
+        XCTAssertEqual(config.panelLayout(for: .finder).tools, ["paste"])
+        config.sharedTools = ["paste", "pinClipboard"]
+        XCTAssertTrue(config.panelLayout(for: .global).tools.isEmpty)
+        XCTAssertEqual(config.panelLayout(for: .browser).tools, MacMouseConfiguration.browserDefaults)
+
+        config.sharedTools = []
+        for context in PanelContext.allCases {
+            let layout = config.panelLayout(for: context)
+            XCTAssertFalse(layout.hasWheel)
+            XCTAssertEqual(layout.tools, context == .browser ? MacMouseConfiguration.browserDefaults : [])
+            XCTAssertEqual(config.middleHoldLayout(for: context), layout)
+        }
+        config.browserTools = []
+        XCTAssertTrue(config.panelLayout(for: .browser).isEmpty)
+    }
+
+    func testCustomAIPositionAndBindingSurviveNewPromptDefault() throws {
+        var custom = MacMouseConfiguration.default
+        custom.sharedTools = ["organize", "quickSkills", "ai", "commands", "fullScreenshot", "fullRecord",
+                              "pageOCR", "translateArea", "translateObject", "clipboard"]
+        custom.keys[.back]?.click = "ai"
+        var loaded = try roundTrip(custom)
+        XCTAssertEqual(loaded.sharedTools, custom.sharedTools)
+        XCTAssertEqual(loaded.middleHoldLayout(for: .finder).slots[2], "ai")
+        loaded.sharedTools = ActionCatalog.dailyToolIDs
+        XCTAssertEqual(loaded.middleHoldLayout(for: .finder).slots[2], "phrases")
+        XCTAssertEqual(loaded.binding(for: .back).click, "ai")
     }
 
     func testCustomSevenToolOrderIsPreservedAndNewTranslationFitsInLastPosition() throws {
@@ -53,7 +98,7 @@ final class PanelOptionsTests: XCTestCase {
 
     func testLegacyConfigurationKeepsExistingWheelBindingsAndDefaultTools() throws {
         var original = MacMouseConfiguration.default
-        original.wheels[.finder]?[3] = "kbd-⌘B"
+        original.wheels[.finder]?[3] = "save"
         let data = try JSONEncoder().encode(original)
         let legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertNil(legacy["panelOverrides"])
@@ -61,7 +106,7 @@ final class PanelOptionsTests: XCTestCase {
         var loaded = try JSONDecoder().decode(MacMouseConfiguration.self, from: data)
         XCTAssertNil(loaded.panelOverrides)
         XCTAssertFalse(loaded.usesAppPanels)
-        XCTAssertEqual(loaded.panelLayout(for: .finder), PanelLayout(slots: ActionCatalog.dailyToolIDs, tools: [], sharedWheel: true))
+        XCTAssertEqual(loaded.panelLayout(for: .finder), PanelLayout(slots: ActionCatalog.dailyToolIDs, tools: ["pinClipboard", "paste"], sharedWheel: true))
         loaded.usesAppPanels = true
         for context in PanelContext.allCases {
             let layout = loaded.panelLayout(for: context)
@@ -75,7 +120,7 @@ final class PanelOptionsTests: XCTestCase {
         var old = appPanels
         old.setPanelTools(["path", "snip", "record"], for: .finder)
         old.editPanel(.browser) { $0.hiddenSlots = [0, 3] }
-        old.assignPanelAction("kbd-⌘B", to: 5, for: .global)
+        old.assignPanelAction("undo", to: 5, for: .global)
         old.preferences.holdDelayMs = 425
         // Limit the payload to the fields that existed in 1.5.2.
         let keys = ["schemaVersion", "keys", "menu", "wheels", "panelOverrides",
@@ -208,13 +253,13 @@ final class PanelOptionsTests: XCTestCase {
             $0.hiddenSlots = [-1, 0, 7, 8]
             $0.tools = [
                 "none", "panel", "native", "region", "pan", "spaces", "dirs", "missing", "kbd-",
-                "copy", "copy", "kbd-⌘B", "paste", "ai", "snip", "record"
+                "copy", "copy", "kbd-⌘B", "paste", "ai", "snip", "record", "pinClipboard"
             ]
         }
         let loaded = try roundTrip(config)
         let saved = try XCTUnwrap(loaded.panelOverrides?[.browser])
         XCTAssertEqual(saved.hiddenSlots, [0, 7])
-        XCTAssertEqual(saved.tools, ["copy", "kbd-⌘B", "paste", "ai", "snip"])
+        XCTAssertEqual(saved.tools, ["copy", "paste", "ai", "snip", "record"])
         XCTAssertEqual(loaded.panelLayout(for: .browser).tools, saved.tools)
     }
 
@@ -231,15 +276,17 @@ final class PanelOptionsTests: XCTestCase {
         XCTAssertEqual(config, hidden)
 
         config.assignPanelAction("kbd-⌘B", to: 2, for: .global)
+        XCTAssertEqual(config, hidden)
+        config.assignPanelAction("pinClipboard", to: 2, for: .global)
         XCTAssertTrue(config.panelOptions(for: .global).showWheel)
         XCTAssertEqual(config.panelOptions(for: .global).hiddenSlots, [4])
-        XCTAssertEqual(config.panelLayout(for: .global).slots[2], "kbd-⌘B")
+        XCTAssertEqual(config.panelLayout(for: .global).slots[2], "pinClipboard")
         XCTAssertEqual(config.panelLayout(for: .global).slots[4], "none")
     }
 
     func testRemovingCustomActionClearsSavedToolsAndSlotsAcrossContexts() throws {
         var config = appPanels
-        let action = CustomAction(id: "user-build", name: "构建", type: .shortcut, target: "⌘B")
+        let action = CustomAction(id: "user-build", name: "构建", type: .appleShortcut, target: "构建")
         config.customActions[action.id] = action
         for context in PanelContext.allCases {
             config.assignPanelAction(action.id, to: 3, for: context)

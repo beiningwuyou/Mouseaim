@@ -70,7 +70,7 @@ enum DesktopSwipeEvent {
             return [event]
         }
         // Earlier systems carry the same gesture on CGEvent fields and require
-        // a companion gesture marker. Unavailable fields select keyboard fallback.
+        // a companion gesture marker. Unsupported fields abort the gesture.
         guard let marker = CGEvent(source: nil), let gesture = CGEventType(rawValue: 29) else { return nil }
         marker.type = gesture
         let unit = Double(Float(bitPattern: 1))
@@ -86,6 +86,17 @@ enum DesktopSwipeEvent {
         guard let encoded = CGEventField(rawValue: 135) else { return nil }
         event.setIntegerValueField(encoded, value: Int64(Float(position).bitPattern))
         return [event, marker]
+    }
+
+    /// A discrete mouse binding uses the same gesture as the interactive drag.
+    static func switchOneSpace(next: Bool) -> Bool {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let offset = (next ? -1.0 : 1.0) * progressForOneSpace(on: screen)
+        guard available, let begin = make(.began, position: 0, speed: 0),
+              let move = make(.changed, position: offset, speed: 0),
+              let end = make(.ended, position: offset, speed: 0) else { return false }
+        for event in begin + move + end { event.post(tap: .cgSessionEventTap) }
+        return true
     }
 
     /// Dock normalizes an offset across the pointer display's entire set of Spaces.

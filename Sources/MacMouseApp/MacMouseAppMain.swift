@@ -85,6 +85,7 @@ enum MacMouseEntry {
 
         let report: [String: Any] = [
             "ok": saveOK && loaded == config,
+            "bundlePath": Bundle.main.bundlePath,
             "bundleIdentifier": Bundle.main.bundleIdentifier ?? "unbundled",
             "schemaVersion": loaded.schemaVersion,
             "sectionsCount": SettingsSection.allCases.count,
@@ -98,7 +99,15 @@ enum MacMouseEntry {
             "launchAtLoginStatus": loginStatusName,
             "nsServicesRegisteredCount": servicesCount,
             "iconBundled": iconExists,
-            "externalMouseCount": devices.count
+            "detectedExternalMice": devices.map {
+                [
+                    "productName": $0.productName,
+                    "vid": $0.vidHex,
+                    "pid": $0.pidHex,
+                    "transport": $0.transport.rawValue,
+                    "isHarpeAce": $0.isHarpeAce
+                ]
+            }
         ]
 
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),
@@ -132,8 +141,6 @@ enum MacMouseEntry {
         defer { preferences.removePersistentDomain(forName: suite) }
         let appState = AppState(configStore: store, allowEventTap: false, startMonitors: false, preferences: preferences)
 
-        appState.detectedDevices = [DeviceRegistry.classify(productName: "Demo Mouse", vendorID: 0,
-                                                            productID: 0, transportRaw: "USB")]
         let windowSize = SettingsWindowLayout.initialSize
         var renderedFiles: [String] = []
 
@@ -191,6 +198,213 @@ enum MacMouseEntry {
             }
         }
 
+        if CommandLine.arguments.contains("--pointer-only") {
+            for section in [SettingsSection.capture, .clipboard, .panel, .keys, .library] {
+                appState.selectedSection = section
+                for scheme in [ColorScheme.light, .dark] {
+                    guard render(MainSettingsView(appState: appState), size: windowSize, scheme: scheme,
+                                 fileName: "\(section.rawValue)-\(scheme).png") else { return 1 }
+                }
+            }
+            let historyBoard = NSPasteboard.withUniqueName()
+            let historyDemo = ClipboardHistory(pasteboard: historyBoard)
+            defer { historyDemo.shutdown(); historyBoard.releaseGlobally() }
+            historyDemo.setEnabled(true)
+            historyDemo.onPin = { _, _ in }
+            historyDemo.onAddToBasket = { _ in }
+            historyBoard.clearContents()
+            historyBoard.setString("今天的原型已更新，欢迎试用。", forType: .string)
+            historyDemo.recordChanges()
+            guard render(ClipboardHistoryView(history: historyDemo).padding(24).background { WheelBackdrop() },
+                         size: CGSize(width: historyDemo.panelSize.width + 48, height: historyDemo.panelSize.height + 48),
+                         scheme: .light, fileName: "history.png", floating: true) else { return 1 }
+            appState.config.browserTools = MacMouseConfiguration.browserDefaults + [BrowserTool("Notion").id, BrowserTool("Obsidian").id]
+            guard render(RadialPanelView(appState: appState, browserPreview: true),
+                         size: CGSize(width: 840, height: 660), scheme: .light, fileName: "browser-panel.png") else { return 1 }
+            let wheel = RadialPanelOverlayState()
+            for context in [PanelContext.finder, .browser] {
+                wheel.layout = appState.config.middleHoldLayout(for: context)
+                wheel.highlightedSlot = wheel.layout.slots.count
+                guard render(FloatingRadialOverlayView(state: wheel).padding(24).background { WheelBackdrop() },
+                             size: CGSize(width: 570, height: 500), scheme: .light,
+                             fileName: "wheel-\(context.rawValue).png", floating: true) else { return 1 }
+            }
+            return 0
+        }
+
+        if CommandLine.arguments.contains("--codex-speed-only") {
+            let catalog = AIModelCatalog(choices: ["codex": [
+                AIModelChoice(id: "gpt-6-luna", efforts: ["medium", "low"]),
+                AIModelChoice(id: "gpt-6.3-astra", efforts: ["low", "ultra"])
+            ]])
+            let ai = AIWorkspace(directory: tempConfigDir, live: false, catalog: catalog)
+            defer { ai.shutdown(); appState.shutdown() }
+            let item = AIPoint(id: "codex", name: "Codex", path: "")
+            for enabled in [false, true] {
+                guard ai.update({ $0.defaultService = "codex"; $0.codexSpeedPreferred = enabled }) else { return 1 }
+                render(AIServiceEditor(ai: ai, item: item), size: CGSize(width: 510, height: 520),
+                       scheme: enabled ? .light : .dark, fileName: enabled ? "speed.png" : "manual.png", floating: true)
+            }
+            return renderedFiles.count == 2 ? 0 : 1
+        }
+
+        if CommandLine.arguments.contains("--capture-basket-only") {
+            defer { appState.shutdown() }
+            let examples = [
+                ("screenshot", OfferContent(status: "已复制", record: {}, add: {}, pin: {}, close: {}, exited: {})),
+                ("screenshots", OfferContent(status: "已复制", record: {}, add: {}, pin: {},
+                                             batchCount: 3, addBatch: {}, close: {}, exited: {})),
+                ("reviewed", OfferContent(status: "已复制并存档", record: nil, add: {},
+                                          batchCount: 2, addBatch: {}, close: {}, exited: {})),
+                ("recording", OfferContent(status: "录屏已保存并复制", record: nil, add: {}, open: {},
+                                           gif: {}, close: {}, exited: {})),
+                ("recording-copy", OfferContent(status: "录屏已保存，未复制", record: nil, add: {}, open: {},
+                                                gif: {}, copy: {}, close: {}, exited: {}))
+            ]
+            for (index, example) in examples.enumerated() {
+                let view = example.1.padding(12)
+                render(view, size: NSHostingView(rootView: view).fittingSize, scheme: index % 2 == 0 ? .light : .dark,
+                       fileName: example.0 + ".png", floating: true)
+            }
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            let basket = FileBasketController(pasteboard: board, showWindows: false)
+            defer { basket.shutdown() }
+            basket.onPasteRequest = {}
+            let recent = ScreenshotBatch { _ in true }
+            recent.connect(to: basket)
+            let ids = (0..<5).map { _ in UUID() }
+            let sections: [SettingsSection] = [.keys, .menu, .panel, .basket]
+            for (index, id) in ids.enumerated() {
+                let file = "sample-\(index).png"
+                if index < sections.count {
+                    appState.selectedSection = sections[index]
+                    render(MainSettingsView(appState: appState), size: windowSize,
+                           scheme: index % 2 == 0 ? .light : .dark, fileName: file)
+                } else {
+                    render(RecordingPreview(controls: RecordingControls()), size: CGSize(width: 876, height: 586),
+                           scheme: .light, fileName: file, floating: true)
+                }
+                guard let png = try? Data(contentsOf: outputDir.appendingPathComponent(file)) else { return 1 }
+                recent.append(id, png: png)
+            }
+            render(FileBasketView(basket: basket), size: basket.panelSize, scheme: .light,
+                   fileName: "basket-recent.png", floating: true)
+            basket.showRecentScreenshots()
+            render(FileBasketView(basket: basket), size: basket.panelSize, scheme: .dark,
+                   fileName: "basket-picker-empty.png", floating: true)
+            for index in [4, 0, 2] { basket.toggleScreenshot(ids[index]) }
+            render(FileBasketView(basket: basket), size: basket.panelSize, scheme: .light,
+                   fileName: "basket-picker.png", floating: true)
+            basket.previewScreenshot(ids[2])
+            render(FileBasketView(basket: basket), size: basket.panelSize, scheme: .dark,
+                   fileName: "basket-preview.png", floating: true)
+            basket.addSelectedScreenshots()
+            let deadline = Date().addingTimeInterval(4)
+            while basket.collecting && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+            guard basket.thumbnails.count == 3, basket.recentScreenshots?.items.map(\.id) == [ids[1], ids[3]] else { return 1 }
+            render(FileBasketView(basket: basket), size: basket.panelSize, scheme: .light,
+                   fileName: "basket-collected.png", floating: true)
+            basket.showRecentScreenshots()
+            render(FileBasketView(basket: basket), size: basket.panelSize, scheme: .light,
+                   fileName: "basket-remaining.png", floating: true)
+            basket.cancelScreenshotPicker()
+            guard let sample = try? Data(contentsOf: outputDir.appendingPathComponent("screenshot.png")) else { return 1 }
+            for _ in 0..<28 { recent.append(UUID(), png: sample) }
+            for count in [3, 1] {
+                while basket.contents.items.count > count, let last = basket.contents.items.last { basket.remove(last) }
+                basket.selectAll()
+                render(FileBasketView(basket: basket), size: basket.panelSize, scheme: .dark,
+                       fileName: "basket-recent-\(count).png", floating: true)
+            }
+            return Set(renderedFiles).count == 18 ? 0 : 1
+        }
+
+        if CommandLine.arguments.contains("--skill-gallery-only") {
+            appState.selectedSection = .skills
+            appState.ai.skillCategory = .prompt
+            render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "prompt.png")
+            for scheme in [ColorScheme.light, .dark] {
+                render(AIPromptGallery(ai: appState.ai), size: AIPromptGallery.size, scheme: scheme,
+                       fileName: scheme == .light ? "gallery.png" : "gallery-dark.png", floating: true)
+            }
+            for (group, name) in [(AIPromptTemplate.Group.reading, "reading"), (.notes, "notes"), (.technical, "technical")] {
+                render(AIPromptGallery(ai: appState.ai, group: group), size: AIPromptGallery.size,
+                       scheme: .light, fileName: name + ".png", floating: true)
+            }
+            appState.shutdown()
+            return Set(renderedFiles).count == 6 ? 0 : 1
+        }
+
+        if CommandLine.arguments.contains("--quick-tools-only") {
+            appState.selectedSection = .phrases
+            render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "phrases-empty.png")
+            let sample = Phrase(title: "A 站开发 · 回归检查", text: "请复查本次改动，先列出可能受影响的页面，再逐项验证。\n保留已有改动，最后说明未验证项。", category: "产品开发", isPinned: true)
+            for phrase in [Phrase(title: "整理会议记录", text: "按已决定、待确认和下一步整理记录，保留原文中的日期与负责人。", category: "日常助手"),
+                           Phrase(title: "确认收到", text: "收到，我会在核对后回复。", category: "日常助手"),
+                           Phrase(title: "A 站开发 · 修复问题", text: "先复现问题，再做最小修改。补充回归测试并说明根因。", category: "产品开发"),
+                           Phrase(title: "A 站开发 · 需求整理", text: "请将以下反馈整理成可验证的开发任务。\n\n{{input}}", category: "AI 协作"),
+                           Phrase(title: "校对发布说明", text: "标出容易被误读的功能描述，给出更准确的写法。", category: "内容发布"),
+                           Phrase(title: "评估备选方案", text: "按成本、收益和可逆性比较，标出还缺少的证据。", category: "分析决策", isPinned: true), sample] {
+                guard appState.phrases.save(phrase) else { return 1 }
+            }
+            render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "phrases.png")
+            render(PhraseListView(library: appState.phrases), size: appState.phrases.paletteLayout.size,
+                   scheme: .dark, fileName: "phrase-picker.png", floating: true)
+            render(PhraseEditor(library: appState.phrases, phrase: sample), size: CGSize(width: 530, height: 532),
+                   scheme: .light, fileName: "phrase-editor.png", floating: true)
+            appState.config.systemSkillIDs = ["search", "fileBasket", "pageOCR"]
+            appState.selectedSection = .skills
+            for (category, name) in [(AISkillsView.Category.local, "local"), (.prompt, "prompt"), (.system, "system")] {
+                appState.ai.skillCategory = category
+                render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: name + ".png")
+            }
+            let local = AISkill.localDefaults[0]
+            render(AISkillEditor(ai: appState.ai, skill: local), size: CGSize(width: 550, height: 640),
+                   scheme: .light, fileName: "steps.png", floating: true)
+            let session = AISession()
+            session.skill = AISkill.localDefaults[1]
+            session.editInput("确认需求\n更新文档\n检查发布版本")
+            session.run(using: nil)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+            guard !session.result.isEmpty else { return 1 }
+            render(AIPanelView(ai: appState.ai, session: session),
+                   size: AIPanelLayout.size(input: session.input, result: session.result, markdown: false),
+                   scheme: .dark, fileName: "local-result.png", floating: true)
+            appState.selectedSection = .panel
+            render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "quick-panel.png")
+            appState.shutdown()
+            return Set(renderedFiles).count == 10 ? 0 : 1
+        }
+
+        let shared = appState.config.usesAppPanels
+        appState.config.usesAppPanels = true
+        let browserRule = AppRule(id: "rule-safari", name: "Safari 浏览器", bundleIdentifier: "com.apple.Safari",
+                                  doubleRightClickToCollect: false)
+        render(RuleEditor(appState: appState, draft: browserRule) { }, size: CGSize(width: 496, height: 520),
+               scheme: .light, fileName: "108-rule-editor.png", floating: true)
+        appState.config.usesAppPanels = shared
+        let review = AISession()
+        var example = AISkill.defaults[0]
+        example.sendMode = .confirm
+        review.skill = example
+        review.editInput("这是一段示例文字。")
+        review.run(using: AIPoint(id: "codex", name: "Codex", path: "/missing", model: "示例模型"), preview: true)
+        render(AIPanelView(ai: appState.ai, session: review), size: CGSize(width: 490, height: 358),
+               scheme: .light, fileName: "119-ai-review.png", floating: true)
+        for (index, step) in GuideView.Step.allCases.enumerated() {
+            render(GuideView(appState: appState, step: step), size: CGSize(width: 616, height: 488),
+                   scheme: index == 2 ? .dark : .light, fileName: "\(100 + index)-guide.png", floating: true)
+        }
+        render(DeviceDiagnosticsView(appState: appState), size: CGSize(width: 570, height: 520),
+               scheme: .light, fileName: "104-devices.png", floating: true)
+        appState.selectedSection = .privacy
+        render(MainSettingsView(appState: appState), size: CGSize(width: 1060, height: 1380), scheme: .light, fileName: "105-privacy.png")
+        render(MainSettingsView(appState: appState), size: SettingsWindowLayout.minimumSize,
+               scheme: .dark, fileName: "106-privacy-small.png")
+        render(GuideView(appState: appState), size: CGSize(width: 616, height: 488),
+               scheme: .dark, fileName: "107-guide-dark.png", floating: true)
+
         appState.selectedSection = .keys
         render(MainSettingsView(appState: appState), size: CGSize(width: 964, height: 630),
                scheme: .light, fileName: "44-keys-small.png")
@@ -201,6 +415,21 @@ enum MacMouseEntry {
         appState.config.preferences.finish = .moon
         appState.selectedButton = .middle
         _ = render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "03-keys-light-moon.png")
+        let previousMiddle = appState.config.keys[.middle]
+        appState.config.keys[.middle]?.holdUp = "mission"
+        render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "110-middle-up.png")
+        let upTarget = MouseBindingTarget.middleUp
+        render(ActionPickerSheet(title: upTarget.title, actionIDs: upTarget.choices(in: appState.config),
+                                 currentActionID: upTarget.actionID(in: appState.config),
+                                 customActions: appState.config.customActions,
+                                 unassignedTitle: upTarget.unassignedTitle(in: appState.config)) { _ in },
+               size: CGSize(width: 424, height: 510), scheme: .light, fileName: "111-middle-up-picker.png", floating: true)
+        let upWheel = RadialPanelOverlayState()
+        upWheel.layout = appState.config.middleHoldLayout(for: .finder)
+        upWheel.highlightedSlot = 0
+        render(FloatingRadialOverlayView(state: upWheel).padding(24).background { WheelBackdrop() },
+               size: CGSize(width: 408, height: 408), scheme: .light, fileName: "112-middle-up-wheel.png", floating: true)
+        appState.config.keys[.middle] = previousMiddle
         appState.selectedButton = .right
         _ = render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "13-keys-right.png")
         appState.selectedButton = .middle
@@ -248,21 +477,39 @@ enum MacMouseEntry {
         appState.selectedSection = .menu
         _ = render(MainSettingsView(appState: appState), size: windowSize, scheme: .dark, fileName: "12-finder-dark.png")
 
-        // Keep development previews independent of local AI tools and accounts.
+        appState.ai.refresh()
+        let deadline = Date().addingTimeInterval(3)
+        while appState.ai.scanning && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
         appState.selectedSection = .aiServices
         _ = render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "14-ai-services.png")
         appState.selectedSection = .skills
+        appState.ai.skillCategory = .prompt
         _ = render(MainSettingsView(appState: appState), size: windowSize, scheme: .light, fileName: "15-ai-skills.png")
-        _ = render(AISkillEditor(ai: appState.ai, skill: AISkill.defaults[0]), size: CGSize(width: 550, height: 570), scheme: .light, fileName: "16-ai-editor.png")
+        _ = render(OrganizerEditor(ai: appState.ai), size: CGSize(width: 520, height: 520),
+                   scheme: .light, fileName: "97-organizer.png", floating: true)
+        var writing = OrganizerPreferences()
+        writing.style = .academic
+        writing.discipline = "计算机科学"
+        writing.detail = .detailed
+        writing.requirements = "保留原文的英文术语与引用编号，区分实验观察和推论。"
+        let originalWriting = appState.ai.settings.organizerPreferences
+        appState.ai.update { $0.organizerPreferences = writing }
+        _ = render(OrganizerEditor(ai: appState.ai), size: CGSize(width: 520, height: 520),
+                   scheme: .dark, fileName: "98-organizer-academic.png", floating: true)
+        appState.ai.update { $0.organizerPreferences = originalWriting }
+        _ = render(AISkillEditor(ai: appState.ai, skill: AISkill.defaults[0]), size: CGSize(width: 550, height: 600), scheme: .light, fileName: "16-ai-editor.png")
         let session = AISession()
         session.skill = AISkill.defaults[0]
         session.serviceID = appState.ai.settings.defaultService
         session.input = "嗯，明天评审之前，我想先把界面发给大家看一下，顺便收一下反馈。"
         session.result = "我想在明天评审前把界面发给大家，提前收集反馈。"
+        session.canReplace = true
         _ = render(AIPanelView(ai: appState.ai, session: session), size: CGSize(width: AIPanelLayout.width, height: AIPanelLayout.compactHeight), scheme: .dark, fileName: "17-ai-panel.png", floating: true)
         appState.selectedSection = .aiServices
         let item = appState.ai.points.first ?? AIPoint.supported[0]
-        _ = render(AIServiceEditor(ai: appState.ai, item: item), size: CGSize(width: 510, height: 455), scheme: .light, fileName: "18-ai-service-editor.png")
+        _ = render(AIServiceEditor(ai: appState.ai, item: item), size: CGSize(width: 510, height: item.id == "codex" ? 520 : 455), scheme: .light, fileName: "18-ai-service-editor.png")
         appState.ai.shutdown()
         appState.selectedSection = .panel
         appState.selectedContext = .finder
@@ -287,10 +534,64 @@ enum MacMouseEntry {
             for file in files { try Data().write(to: file) }
             try Data().write(to: target.appendingPathComponent(names[0]))
         } catch { return 1 }
-        preferences.set(["/Mouseaim-Demo/Documents/项目资料"], forKey: "fileDestinations.favorites")
+        preferences.set(["/Users/demo/Documents/项目资料"], forKey: "fileDestinations.favorites")
         let sampleFiles = files + [target.appendingPathComponent(names[0])]
         let basketBoard = NSPasteboard.withUniqueName()
         defer { basketBoard.releaseGlobally() }
+        let reading = FileBasketController(pasteboard: basketBoard, showWindows: false)
+        reading.onPasteRequest = {}
+        let paragraphs = ["读文章时，可以先摘下感兴趣的段落。", "有些问题值得在第二遍阅读时再想一想。",
+                          "整理笔记时，保留原文的段落和换行。", "给每篇文章留下一句自己的总结。"]
+        for (count, name) in [(1, "114-basket-single"), (3, "115-basket-three"), (4, "113-basket-excerpts")] {
+            for paragraph in paragraphs[reading.contents.items.count..<count] {
+                reading.finishCollection(reading.beginCollection(), web: .text(paragraph))
+            }
+            let deadline = Date().addingTimeInterval(3)
+            while reading.collecting && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+            guard reading.contents.items.count == count, reading.copiesExcerpts else { return 1 }
+            if count == 4 { reading.setSelection([reading.contents.items[0].id, reading.contents.items[2].id]) }
+            render(FileBasketView(basket: reading).padding(24).background { WheelBackdrop() },
+                   size: CGSize(width: reading.panelSize.width + 48, height: reading.panelSize.height + 48),
+                   scheme: count == 3 ? .dark : .light, fileName: name + ".png", floating: true)
+        }
+        reading.copyAll()
+        guard basketBoard.string(forType: .string) == paragraphs[0] + "\n\n" + paragraphs[2],
+              basketBoard.availableType(from: [.fileURL]) == nil else { return 1 }
+        render(BasketCollectionBar(basket: reading), size: CGSize(width: 552, height: 66),
+               scheme: .light, fileName: "116-basket-text-strip.png", floating: true)
+        reading.shutdown()
+        // Exercise the same attachment and preview readers with disposable data.
+        let hoverBasket = FileBasketController(pasteboard: basketBoard, showWindows: false)
+        hoverBasket.onPasteRequest = {}
+        let sampleText = "日落前的半小时，远处的山脊先变成了蓝色。\n\n太阳落到山背后，靠近地平线的云仍然是明亮的橙色。再过一会儿，山谷里的灯会一盏盏亮起来。"
+        let landscape = ImageRenderer(content: WheelBackdrop().frame(width: 420, height: 560)
+            .environment(\.colorScheme, .light))
+        guard let raster = landscape.cgImage, let landscapeData = try? RegionCapture.encodePNG(raster) else { return 1 }
+        hoverBasket.addImage(landscapeData)
+        hoverBasket.addText(sampleText)
+        let ready = Date().addingTimeInterval(3)
+        while hoverBasket.collecting && Date() < ready { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        guard hoverBasket.contents.items.count == 2 else { return 1 }
+        for (index, item) in hoverBasket.contents.items.enumerated() {
+            var content: BasketPreviewContent?
+            Task { content = await BasketPreviewContent.load(item, excerpt: index == 1 ? sampleText : nil) }
+            let until = Date().addingTimeInterval(3)
+            while content == nil && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+            guard let content else { return 1 }
+            switch (index, content) {
+            case (0, .image), (1, .text): break
+            default: return 1
+            }
+            hoverBasket.setSelection([item.id])
+            let preview = BasketPreviewCard(content: content, title: index == 0 ? "PNG 图片" : "文字摘录")
+            let canvas = HStack(spacing: 10) {
+                FileBasketView(basket: hoverBasket).frame(width: hoverBasket.panelSize.width, height: hoverBasket.panelSize.height)
+                preview
+            }.padding(28).background { WheelBackdrop().environment(\.colorScheme, index == 0 ? .dark : .light) }
+            render(canvas, size: NSHostingView(rootView: canvas).fittingSize, scheme: index == 0 ? .light : .dark,
+                   fileName: index == 0 ? "117-basket-hover-image.png" : "118-basket-hover-text.png", floating: true)
+        }
+        hoverBasket.shutdown()
         let basket = FileBasketController(previewURLs: sampleFiles, pasteboard: basketBoard, showWindows: false)
         basket.onPasteRequest = {}
         basket.finishCollection(basket.beginCollection(), web: .text("整理需求时，保留用户原话中的关键约束。"))
@@ -339,11 +640,11 @@ enum MacMouseEntry {
         render(FileDestinationView(model: chooser), size: destinationSize, scheme: .dark,
                fileName: "24-transfer-preview.png", floating: true)
         render(ClipboardExportView(content: .text(#"{"project":"Mouseaim","version":"1.16"}"#),
-                                   directory: URL(fileURLWithPath: "/Mouseaim-Demo/Documents"), format: .json,
+                                   directory: URL(fileURLWithPath: "/Users/demo/Documents"), format: .json,
                                    onCancel: {}, onSaved: { _ in }), size: CGSize(width: 488, height: 314),
                scheme: .light, fileName: "25-save-clipboard.png", floating: true)
         render(OfferContent(status: "已复制", record: {}, add: {}, pin: {}, close: {}, exited: {}),
-               size: CGSize(width: 410, height: 68), scheme: .light, fileName: "26-screenshot-actions.png", floating: true)
+               size: CGSize(width: 490, height: 68), scheme: .light, fileName: "26-screenshot-actions.png", floating: true)
         appState.selectedSection = .menu
         appState.selectedScene = .space
         render(MainSettingsView(appState: appState), size: windowSize,
@@ -376,7 +677,7 @@ enum MacMouseEntry {
         board.clearContents()
         board.setString("这几张图已经处理好了，请看一下。", forType: .string)
         history.recordChanges()
-        history.recordRecording(URL(fileURLWithPath: "/Mouseaim-Demo/Documents/MouseAim/视频/录屏 12.46.mp4"), copied: false)
+        history.recordRecording(URL(fileURLWithPath: "/Users/demo/Documents/MouseAim/视频/录屏 12.46.mp4"), copied: false)
         guard let png = try? RegionCapture.encodePNG(document.image),
               history.copyScreenshot(id: UUID(), png: png) else { return 1 }
         render(ClipboardHistoryView(history: history).padding(24).background { WheelBackdrop() },
@@ -487,7 +788,7 @@ enum MacMouseEntry {
                                         preview: "分享前请检查最新改动。").padding(24).background { WheelBackdrop() },
                size: CGSize(width: exampleSize.width + 48, height: exampleSize.height + 48), scheme: .light, fileName: "57-translation.png", floating: true)
         render(OfferContent(status: "录屏已保存并复制", record: nil, add: {}, open: {}, gif: {}, close: {}, exited: {}),
-               size: CGSize(width: 480, height: 72), scheme: .light, fileName: "60-recording-saved.png", floating: true)
+               size: CGSize(width: 564, height: 72), scheme: .light, fileName: "60-recording-saved.png", floating: true)
         controls.set(.paused)
         render(RecordingBar(controls: controls), size: CGSize(width: 356, height: 72),
                scheme: .dark, fileName: "58-recording-paused.png", floating: true)
@@ -518,13 +819,13 @@ enum MacMouseEntry {
         render(KeysGesturesView(appState: appState), size: narrow, scheme: .dark,
                fileName: "88-narrow-keys.png", floating: true)
         appState.config.keys[.middle] = KeyBinding(click: "clipboard", hold: "mission", drag: "spaces",
-                                                  left: "kbd-⌘⇧T", right: "forward")
+                                                  left: "restoreTab", right: "forward")
         render(MainSettingsView(appState: appState), size: windowSize, scheme: .light,
                fileName: "89-middle-custom.png")
         let dragTarget = MouseBindingTarget.middleLeft
         render(ActionPickerSheet(title: dragTarget.title, actionIDs: dragTarget.choices(in: appState.config),
                                  currentActionID: dragTarget.actionID(in: appState.config),
-                                 customActions: appState.config.customActions, allowShortcutRecording: true) { _ in },
+                                 customActions: appState.config.customActions) { _ in },
                size: CGSize(width: 424, height: 510), scheme: .light, fileName: "90-middle-picker.png", floating: true)
         // Exercise the laptop-only layout even on a build Mac with a mouse.
         appState.detectedDevices = []
@@ -554,8 +855,8 @@ enum MacMouseEntry {
                size: CGSize(width: 326, height: 340), scheme: .dark,
                fileName: "96-general-help-dark.png", floating: true)
         appState.shutdown()
-        print("Rendered \(renderedFiles.count) offscreen UI snapshots")
-        return renderedFiles.count == 96 ? 0 : 1
+        print("Rendered \(renderedFiles.count) offscreen UI snapshots into \(outputDir.path)")
+        return renderedFiles.count == 119 && Set(renderedFiles).count == 119 ? 0 : 1
     }
 }
 
@@ -580,6 +881,7 @@ final class MacMouseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let menuBarOnly = startInBackground || Self.isBackgroundLaunch(NSAppleEventManager.shared().currentAppleEvent)
         let state = AppState(allowEventTap: allowEventTap, startMonitors: true)
         self.appState = state
+        if allowEventTap { state.checkForInterruptedRecordings() }
         NSApp.servicesProvider = state.servicesProvider
         installMainMenu()
 
@@ -589,7 +891,7 @@ final class MacMouseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
         statusBarController = StatusBarController(
             appState: state,
-            onShowSettings: { [weak self] in self?.showMainWindow(activate: true) },
+            onShowSettings: { [weak self] in self?.showSettings() },
             onOpenRealFileTools: { [weak self] in
                 self?.appState?.selectedSection = .menu
                 self?.appState?.useRealFilesMode = true
@@ -603,6 +905,7 @@ final class MacMouseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
 
         if !menuBarOnly {
+            if pendingOpenURLs.isEmpty { state.presentGuideIfNeeded() }
             showMainWindow(activate: false)
         }
 
@@ -636,34 +939,37 @@ final class MacMouseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let app = group("Mouseaim")
         app.addItem(withTitle: "关于 Mouseaim", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        app.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: "").target = self
         app.addItem(.separator())
-        app.addItem(withTitle: "隐藏 Mouseaim", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "退出 Mouseaim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: "隐藏 Mouseaim", action: #selector(NSApplication.hide(_:)), keyEquivalent: "")
+        app.addItem(withTitle: "退出 Mouseaim", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
 
         let edit = group("编辑")
-        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "")
         edit.addItem(.separator())
-        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "")
 
         let view = group("显示")
         for pane in SettingsSection.navigationOrder {
-            let item = view.addItem(withTitle: pane.title, action: #selector(selectPane(_:)), keyEquivalent: pane.keyEquivalent)
+            let item = view.addItem(withTitle: pane.title, action: #selector(selectPane(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = pane.rawValue
         }
         let window = group("窗口")
-        window.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "")
+        window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "")
         NSApp.windowsMenu = window
         NSApp.mainMenu = main
     }
 
-    @objc private func showSettings() { showMainWindow(activate: true) }
+    @objc private func showSettings() {
+        appState?.presentGuideIfNeeded()
+        showMainWindow(activate: true)
+    }
 
     @objc private func selectPane(_ sender: NSMenuItem) {
         guard mainWindow?.attachedSheet == nil, let raw = sender.representedObject as? String,
@@ -679,7 +985,7 @@ final class MacMouseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !Self.isBackgroundLaunch(NSAppleEventManager.shared().currentAppleEvent) else { return false }
         if mainWindow?.isVisible != true || mainWindow?.isMiniaturized == true {
-            showMainWindow(activate: true)
+            showSettings()
             return false
         }
         return true
@@ -703,12 +1009,7 @@ final class MacMouseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             alert.runModal()
             return .terminateCancel
         }
-        guard let state = appState, state.recorder.isRecording else { return .terminateNow }
-        state.afterRecording = {
-            Task { @MainActor in NSApp.reply(toApplicationShouldTerminate: true) }
-        }
-        state.recorder.stop()
-        return .terminateLater
+        return appState?.requestCaptureTermination() ?? .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {

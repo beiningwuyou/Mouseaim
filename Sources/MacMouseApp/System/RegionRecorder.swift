@@ -4,6 +4,58 @@ import CoreGraphics
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+enum RecordingSpace {
+    static let megabyte: Int64 = 1_048_576
+    static let startMinimum = 512 * megabyte
+    enum Level { case normal, low, stop }
+
+    // A single section moves into place. Joining paused or repositioned
+    // sections requires a second file on the same volume.
+    static func level(free: Int64?, mergeBytes: Int64 = 0) -> Level {
+        guard let free else { return .normal }
+        let remaining = max(0, free) - max(0, mergeBytes)
+        if remaining < 256 * megabyte { return .stop }
+        if remaining < 1024 * megabyte { return .low }
+        return .normal
+    }
+
+    static func available(at directory: URL) -> Int64? {
+        let fresh = URL(fileURLWithPath: directory.path, isDirectory: true)
+        let values = try? fresh.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        return values?.volumeAvailableCapacity.map(Int64.init)
+    }
+}
+
+/// The crop always stays in display points. Scale only the encoded pixels,
+/// keeping the same dimensions across pauses and moves.
+enum RecordingProfile: String, CaseIterable {
+    case smooth, detail, compact
+
+    var title: String {
+        switch self {
+        case .smooth: "流畅 · 60 帧/秒"
+        case .detail: "高清 · 30 帧/秒"
+        case .compact: "节能 · 30 帧/秒"
+        }
+    }
+
+    var fps: Int32 { self == .smooth ? 60 : 30 }
+
+    func outputSize(points: CGSize, scale: CGFloat) -> CGSize {
+        guard points.width.isFinite, points.height.isFinite, scale.isFinite,
+              points.width > 0, points.height > 0, scale > 0 else { return .zero }
+        let limit: CGSize
+        switch self {
+        case .smooth: limit = CGSize(width: 2560, height: 1600)
+        case .detail: limit = CGSize(width: 4096, height: 2304)
+        case .compact: limit = CGSize(width: 1920, height: 1080)
+        }
+        let factor = min(scale, limit.width / points.width, limit.height / points.height)
+        return CGSize(width: floor(points.width * factor / 2) * 2,
+                      height: floor(points.height * factor / 2) * 2)
+    }
+}
+
 /// Accepts CGEvent.location coordinates (global screen points, origin at top left).
 @MainActor
 final class RegionRecorder {
@@ -15,6 +67,8 @@ final class RegionRecorder {
     let controls = RecordingControls()
     private let overlay = RecordingOverlay()
     private var converting = false
+    private(set) var isRecovering = false
+    var recoveryRegistry: URL?
     // Keep the stop control available through startup and file finalization.
     var isRecording: Bool { stopSession != nil }
 
@@ -33,8 +87,9 @@ final class RegionRecorder {
         overlay.containsBar(RegionCapture.appKitPoint(point))
     }
 
-    func start(in area: CGRect) {
+    func start(in area: CGRect, profile: RecordingProfile = .smooth) {
         guard !isRecording else { return }
+        guard !isRecovering else { onFeedback?("正在恢复录屏，请稍后再试。"); return }
         guard #available(macOS 15.0, *) else {
             onFeedback?("录屏需要 macOS 15 或更高版本。")
             return
@@ -59,6 +114,7 @@ final class RegionRecorder {
         let destination: URL
         do { destination = try resolveDirectory?() ?? directory }
         catch { onFeedback?("无法打开录屏存档，请在「屏幕录制」中检查存档位置和权限。"); return }
+        let stamp = pasteboard.changeCount
         controls.showsMove = area.size != CGDisplayBounds(displayID).size
         controls.set(.preparing)
         if includingWindow == nil {
@@ -78,14 +134,13 @@ final class RegionRecorder {
             controls.endMove = nil
             if let file {
                 lastRecording = file
-                // A file reference matches Finder's paste format and keeps movie
-                // bytes out of both the pasteboard and clipboard history.
-                pasteboard.clearContents()
-                let copied = pasteboard.writeObjects([file as NSURL])
+                ArchiveOwnership.mark(file)
+                let copied = copyRecording(file, ifUnchanged: stamp)
+                if controls.stoppedForSpace { onFeedback?("存档空间不足，已提前停止并保存录屏。") }
                 if onSaved?(file, finalArea, copied) != true {
                     onFeedback?(copied
                         ? "\(message)并复制，可从菜单栏打开。"
-                        : "\(message)，未能复制。可从菜单栏在访达中显示。")
+                        : "\(message)，未覆盖剪贴板。可在「屏幕录制」中复制。")
                 }
             } else {
                 onFeedback?(message)
@@ -102,12 +157,69 @@ final class RegionRecorder {
         controls.beginMove = { [weak session] in session?.beginMove() ?? false }
         controls.moveBy = { [weak session] in session?.moveBy($0) }
         controls.endMove = { [weak session] in session?.endMove(cancelled: $0) }
-        session.begin(directory: destination, includingWindow: includingWindow)
+        session.begin(directory: destination, registry: recoveryRegistry, includingWindow: includingWindow, profile: profile)
         onChange?()
+    }
+
+    func checkRecovery(in directory: URL, interactive: Bool) {
+        guard let registry = recoveryRegistry, #available(macOS 15.0, *) else { return }
+        guard !isRecording, !isRecovering else {
+            if interactive { onFeedback?("请等待当前录制或恢复完成。") }
+            return
+        }
+        if interactive { isRecovering = true }
+        Task {
+            defer { if interactive { isRecovering = false } }
+            let items = await Task.detached(priority: .utility) {
+                RecordingRecovery.find(in: directory, registry: registry)
+            }.value
+            guard !items.isEmpty else {
+                if interactive { onFeedback?("当前存档位置没有可恢复的中断录屏。") }
+                return
+            }
+            guard interactive else {
+                if !isRecording { onFeedback?("发现中断的录屏，可在「屏幕录制」中恢复。") }
+                return
+            }
+            let prompt = NSAlert()
+            prompt.messageText = "恢复 \(items.count) 次中断的录屏？"
+            prompt.informativeText = "原片段会保留在「视频」文件夹内，并尝试将可读取的内容合并为 MP4。未写完的画面可能无法播放。不会自动复制或打开视频。"
+            prompt.addButton(withTitle: "恢复")
+            prompt.addButton(withTitle: "取消")
+            guard prompt.runModal() == .alertFirstButtonReturn else { return }
+            onFeedback?("正在恢复录屏…")
+            var completed = 0
+            for item in items {
+                if (try? await item.restore()) != nil { completed += 1 }
+            }
+            if completed == items.count {
+                onFeedback?("已恢复 \(completed) 个视频，原片段保留在「视频」文件夹。")
+            } else {
+                onFeedback?("已生成 \(completed) 个视频。部分录屏无法合并，请检查「视频」文件夹的原片段和可用空间。")
+            }
+        }
     }
 
     func stop() {
         stopSession?()
+    }
+
+    /// Pass a generation only for automatic copies. Manual copies are explicit
+    /// and can intentionally replace the current pasteboard item.
+    @discardableResult
+    func copyRecording(_ movie: URL, ifUnchanged stamp: Int? = nil) -> Bool {
+        let automatic = stamp != nil
+        guard movie.isFileURL, movie.pathExtension == "mp4",
+              (try? movie.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              FileManager.default.isReadableFile(atPath: movie.path) else {
+            if !automatic { onFeedback?("录屏文件已移动或不可用。") }
+            return false
+        }
+        guard stamp == nil || stamp == pasteboard.changeCount else { return false }
+        pasteboard.clearContents()
+        let copied = pasteboard.writeObjects([movie as NSURL])
+        if !automatic { onFeedback?(copied ? "已复制视频文件。" : "未能复制视频，请重试。") }
+        return copied
     }
 
     func open(_ movie: URL) {
@@ -187,6 +299,7 @@ private final class RecordingSession: NSObject, SCStreamDelegate, SCRecordingOut
     private var files: RecordingFiles?
     private var parts: [URL] = []
     private var timeout: Task<Void, Never>?
+    private var spaceMonitor: Task<Void, Never>?
     private var stream: SCStream?
     private var output: SCRecordingOutput?
     private let displayID: CGDirectDisplayID
@@ -208,9 +321,15 @@ private final class RecordingSession: NSObject, SCStreamDelegate, SCRecordingOut
         self.completion = completion
     }
 
-    func begin(directory: URL, includingWindow: CGWindowID?) {
+    func begin(directory: URL, registry: URL?, includingWindow: CGWindowID?, profile: RecordingProfile) {
         Task {
             do {
+                let capacity = await Task.detached { RecordingSpace.available(at: directory) }.value
+                guard state == .preparing else { return }
+                if let capacity, capacity < RecordingSpace.startMinimum {
+                    return finish("存档位置可用空间不足 512 MiB。请释放空间或更改位置后再录屏。")
+                }
+                controls.lowSpace = RecordingSpace.level(free: capacity) == .low
                 // Keep the departing quick panel or region picker out of the first frame.
                 try await Task.sleep(for: .milliseconds(160))
                 guard state == .preparing else { return }
@@ -240,20 +359,23 @@ private final class RecordingSession: NSObject, SCStreamDelegate, SCRecordingOut
                 }
 
                 config.sourceRect = area.offsetBy(dx: -displayBounds.minX, dy: -displayBounds.minY)
-                // Preserve Retina pixels up to the H.264 limit. Never expand the selected bounds.
-                let scale = min(CGFloat(filter.pointPixelScale), 4096 / area.width, 2304 / area.height)
-                config.width = Int(area.width * scale) / 2 * 2
-                config.height = Int(area.height * scale) / 2 * 2
+                let size = profile.outputSize(points: area.size, scale: CGFloat(filter.pointPixelScale))
+                config.width = Int(size.width)
+                config.height = Int(size.height)
                 guard config.width >= 16, config.height >= 16 else {
                     return finish("录屏区域过窄，请重新框选。")
                 }
-                config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+                config.minimumFrameInterval = CMTime(value: 1, timescale: profile.fps)
+                // Keep capture and H.264 recording in ScreenCaptureKit. Avoid
+                // full BGRA surfaces and per-frame copies through the app.
+                config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                config.queueDepth = 5
                 config.showsCursor = includingWindow == nil
                 config.showMouseClicks = false
                 config.capturesAudio = false
                 config.captureMicrophone = false
 
-                files = try RecordingFiles(directory: directory)
+                files = try RecordingFiles(directory: directory, registry: registry)
                 let capture = SCStream(filter: filter, configuration: config, delegate: self)
                 stream = capture
                 try attachOutput()
@@ -262,9 +384,38 @@ private final class RecordingSession: NSObject, SCStreamDelegate, SCRecordingOut
                 guard state == .starting else { return }
                 state = .running
                 controls.set(.running)
+                monitorSpace(in: directory)
                 if stopRequested { stop() }
             } catch {
                 if state == .preparing || state == .starting { finish("无法开始录屏。\(error.localizedDescription)") }
+            }
+        }
+    }
+
+    private func monitorSpace(in directory: URL) {
+        spaceMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(self?.controls.lowSpace == true ? 2 : 8)) }
+                catch { break }
+                guard let self, let files else { break }
+                let count = parts.count + (output == nil ? 0 : 1)
+                let level = await Task.detached(priority: .utility) {
+                    var required: Int64 = 0
+                    if count > 1 {
+                        for index in 1...count {
+                            let info = try? files.part(index).resourceValues(forKeys: [.fileSizeKey])
+                            required += Int64(info?.fileSize ?? 0)
+                        }
+                    }
+                    return RecordingSpace.level(free: RecordingSpace.available(at: directory), mergeBytes: required)
+                }.value
+                guard !Task.isCancelled, state != .finished, state != .exporting, state != .stopping else { break }
+                if controls.lowSpace != (level != .normal) { controls.lowSpace = level != .normal }
+                if level == .stop {
+                    controls.stoppedForSpace = true
+                    stop()
+                    break
+                }
             }
         }
     }
@@ -373,6 +524,9 @@ private final class RecordingSession: NSObject, SCStreamDelegate, SCRecordingOut
     func discard() {
         guard state != .exporting, state != .finished, state != .stopping else { return }
         discarding = true
+        // Stop even if the registry is unavailable. close(preserve: false)
+        // removes the staging folder and retries invalidating the ticket.
+        try? files?.forget()
         stop()
     }
 
@@ -409,6 +563,7 @@ private final class RecordingSession: NSObject, SCStreamDelegate, SCRecordingOut
 
     private func save() {
         guard state != .exporting, state != .finished else { return }
+        spaceMonitor?.cancel()
         move = nil
         guard !discarding, let files, !parts.isEmpty else {
             return finish("已取消录屏。")
@@ -432,6 +587,7 @@ private final class RecordingSession: NSObject, SCStreamDelegate, SCRecordingOut
         guard state != .finished else { return }
         let shouldStop = state != .exporting && state != .stopping
         state = .finished
+        spaceMonitor?.cancel()
         timeout?.cancel()
         if shouldStop { stream?.stopCapture(completionHandler: nil) }
         stream = nil

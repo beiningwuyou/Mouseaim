@@ -15,10 +15,18 @@ struct ActionLibraryView: View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return ActionCatalog.assignableActionIDs(customActions: custom).compactMap { id in
             let item = ActionCatalog.descriptor(for: id, customActions: custom)
-            return term.isEmpty || item.title.localizedCaseInsensitiveContains(term)
-                || custom[id]?.target.localizedCaseInsensitiveContains(term) == true
-                || id.localizedCaseInsensitiveContains(term) ? item : nil
+            return term.isEmpty || item.matchesActionSearch(term)
+                || custom[id]?.target.localizedCaseInsensitiveContains(term) == true ? item : nil
         }
+    }
+
+    // Older exports may still contain keyboard actions. They can be replaced
+    // or removed here, but never offered as new assignments.
+    private var retired: [CustomAction] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return appState.config.customActions.values.filter {
+            $0.type == .shortcut && (term.isEmpty || $0.name.localizedCaseInsensitiveContains(term))
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private enum Category: String, CaseIterable {
@@ -35,20 +43,21 @@ struct ActionLibraryView: View {
         if appState.config.customActions[item.id] != nil { return .custom }
         switch item.id {
         case "screen", "snip", "record", "fullScreenshot", "fullRecord": return .capture
-        case "organize", "quickSkills", "ai", "translateObject", "translateArea", "pageOCR": return .intelligence
+        case "organize", "quickSkills", "localSkill", "ai", "translateObject", "translateArea", "pageOCR": return .intelligence
         case "panel", "prev", "next", "mission", "expose", "desk", "search", "commands", "close": return .system
         case "translatePage", "back", "forward", "newtab", "restoreTab", "closeTab", "url", "refresh", "zoom": return .browser
-        case "copy", "paste", "cut", "undo", "save", "all", "clipboard": return .editing
+        case "copy", "paste", "cut", "undo", "save", "all", "clipboard", "pinClipboard", "phrases": return .editing
         default: return .files
         }
     }
 
     var body: some View {
         let items = matching
+        let retiredItems = retired
         let groups = Dictionary(grouping: items, by: group)
         VStack(spacing: 14) {
             HStack(spacing: 14) {
-                ActionSearchField(text: $query, prompt: "搜索动作或快捷键")
+                ActionSearchField(text: $query, prompt: "搜索动作")
                     .frame(height: 28)
                 Button("新建动作", systemImage: "plus") { showingNewCustom = true }
             }
@@ -62,11 +71,23 @@ struct ActionLibraryView: View {
                         }
                     }
                 }
+                if !retiredItems.isEmpty {
+                    Section("已停用的旧动作") {
+                        ForEach(retiredItems) { item in
+                            HStack {
+                                Label(item.name, systemImage: "minus.circle").lineLimit(1)
+                                Spacer()
+                                Button("更换或删除…") { editing = item }
+                                    .accessibilityLabel("更换或删除「\(item.name)」")
+                            }.frame(minHeight: 30)
+                        }
+                    }
+                }
             }
             .listStyle(.inset)
             .clipShape(.rect(cornerRadius: 12))
             .overlay {
-                if items.isEmpty { ContentUnavailableView.search(text: query) }
+                if items.isEmpty && retiredItems.isEmpty { ContentUnavailableView.search(text: query) }
             }
         }
         .padding(.horizontal, 24)
@@ -86,6 +107,7 @@ struct ActionLibraryView: View {
         var positions = MouseBindingTarget.allCases
             .filter { $0.actionID(in: appState.config) == id }
             .map(\.title)
+        if appState.config.systemSkillIDs.contains(id) { positions.append("快捷 Skill") }
         for scene in FinderScene.allCases where appState.config.menuEntries(for: scene).contains(where: { $0.id == id && $0.enabled }) {
             positions.append("右键菜单 · \(scene.title)")
         }
@@ -96,7 +118,7 @@ struct ActionLibraryView: View {
                     positions.append("快捷面板 · \(context.title)")
                 }
             }
-        } else if appState.config.sharedTools.contains(id) {
+        } else if appState.config.sharedTools.contains(id) || appState.config.panelLayout(for: .global).tools.contains(id) {
             positions.append("快捷面板")
         }
         guard let first = positions.first else { return nil }
@@ -152,34 +174,45 @@ struct ActionLibraryView: View {
     }
 }
 
-private struct CustomActionEditorSheet: View {
+struct CustomActionEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var appState: AppState
     let existing: CustomAction?
+    let forSystemSkills: Bool
 
     @State private var name: String
     @State private var type: CustomActionType
     @State private var target: String
     @State private var warning = ""
-    @State private var showingRecorder = false
     @State private var choosingApp = false
     @State private var confirmingDelete = false
 
-    init(appState: AppState, existing: CustomAction?) {
+    init(appState: AppState, existing: CustomAction?, forSystemSkills: Bool = false) {
         self.appState = appState
         self.existing = existing
+        self.forSystemSkills = forSystemSkills
         _name = State(initialValue: existing?.name ?? "")
-        _type = State(initialValue: existing?.type ?? .shortcut)
-        _target = State(initialValue: existing?.target ?? "")
+        let activeAction = existing?.type == .shortcut ? nil : existing
+        _type = State(initialValue: activeAction?.type ?? .openApp)
+        _target = State(initialValue: activeAction?.target ?? "")
     }
 
     private var targetLabel: String {
         switch type {
-        case .shortcut: return "快捷键"
+        case .shortcut: return "已停用"
         case .openURL: return "网址"
         case .appleShortcut: return "指令名称或标识符"
         case .openApp: return "应用"
         }
+    }
+
+    private var saveHint: String {
+        if existing?.type == .shortcut { return "此动作已停用。请选择新的执行方式，或删除此动作。" }
+        if forSystemSkills {
+            return existing == nil ? "保存后，动作会加入「快捷 Skill」和动作库。" :
+                "修改将应用到动作库和所有已分配的位置。"
+        }
+        return "保存后，可将动作分配给鼠标按键、访达菜单或快捷面板。"
     }
 
     var body: some View {
@@ -201,9 +234,7 @@ private struct CustomActionEditorSheet: View {
                         } else {
                             TextField(type.placeholder, text: $target).labelsHidden()
                         }
-                        if type == .shortcut {
-                            Button("录制…") { showingRecorder = true }
-                        } else if type == .openApp {
+                        if type == .openApp {
                             Button("选择…") { choosingApp = true }
                         } else if type == .appleShortcut {
                             ShortcutBindingMenu(library: appState.shortcutLibrary) { item in
@@ -215,7 +246,7 @@ private struct CustomActionEditorSheet: View {
                     }
                 }
             }
-            Text(warning.isEmpty ? "保存后，可将动作分配给鼠标按键、访达菜单或快捷面板。" : warning)
+            Text(warning.isEmpty ? saveHint : warning)
                 .foregroundStyle(warning.isEmpty ? Color.secondary : Color.red)
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
@@ -224,15 +255,12 @@ private struct CustomActionEditorSheet: View {
                     Button("删除…", role: .destructive) { confirmingDelete = true }
                 }
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存", action: save).keyboardShortcut(.defaultAction)
+                Button("取消") { dismiss() }
+                Button("保存", action: save).buttonStyle(.borderedProminent)
             }
         }
         .padding(24)
         .frame(width: 465)
-        .sheet(isPresented: $showingRecorder) {
-            ShortcutRecorderSheet { combo in target = combo }
-        }
         .fileImporter(isPresented: $choosingApp, allowedContentTypes: [.applicationBundle]) { result in
             do {
                 let url = try result.get()
@@ -260,12 +288,18 @@ private struct CustomActionEditorSheet: View {
             warning = "请填写动作名称和\(targetLabel)。"
             return
         }
-        if type == .shortcut && ShortcutParser.parse(content) == nil {
-            warning = "无法识别此快捷键，请点按「录制…」重新输入。"
+        guard type != .shortcut else { return }
+        let id = existing?.id ?? "user-\(UUID().uuidString)"
+        var config = appState.config
+        let inQuickSkills = forSystemSkills || config.systemSkillIDs.contains(id)
+        config.customActions[id] = CustomAction(id: id, name: title, type: type, target: content)
+        if inQuickSkills && !config.supportsSystemSkill(id) {
+            warning = type == .openURL ? "请填写以 http:// 或 https:// 开头的完整网址。" :
+                "请检查\(targetLabel)，或从列表中选择有效的项目。"
             return
         }
-        let id = existing?.id ?? "user-\(UUID().uuidString)"
-        appState.config.customActions[id] = CustomAction(id: id, name: title, type: type, target: content)
+        if forSystemSkills && existing == nil { config.systemSkillIDs.append(id) }
+        appState.config = config
         appState.persistConfig(toast: "已保存「\(title)」")
         dismiss()
     }
@@ -363,7 +397,7 @@ private struct ActionBindSheet: View {
             }
             HStack {
                 Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("关闭") { dismiss() }
             }
         }
         .padding(22)

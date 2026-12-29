@@ -9,6 +9,7 @@ extension AppState {
         }
 
         let feedback: (String) -> Void = { [weak self] in self?.notice.show($0) }
+        phrases.onFeedback = feedback
         shortcutLibrary.onFeedback = feedback
         clipboardHistory.onFeedback = feedback
         clipboardHistory.onEnableRequested = { [weak self] in
@@ -31,7 +32,7 @@ extension AppState {
     }
 
     func performQuickTool(_ id: String, origin: QuickActionOrigin? = nil) {
-        if let tool = CaptureTool(rawValue: id) {
+        if let tool = CaptureTool(rawValue: id == "screen" ? "snip" : id) {
             performCapture(tool, origin: origin)
             return
         }
@@ -41,21 +42,59 @@ extension AppState {
             else { notice.show("请先恢复增强并启用「中转站」。") }
         case "favorites":
             destinations.show(sources: [], mode: .open)
-        case "organize", "quickSkills":
+        case "organize":
             guard origin?.isCurrent != false else { return }
-            if id == "organize" { ai.organizeSelection() }
-            else { quickSkillMenu.present(ai, origin: origin) }
+            ai.organizeSelection()
+        case "phrases":
+            guard origin?.isCurrent != false else { return }
+            phrases.show(at: origin?.point)
+        case "quickSkills", "localSkill":
+            showQuickSkills(localOnly: id == "localSkill", origin: origin ?? .current)
         case "ai":
             ai.show()
         case "clipboard":
+            guard requireEnhancements(), origin?.isCurrent != false else { return }
+            clipboardHistory.show(at: origin?.point)
+        case "paste":
+            guard requireEnhancements(), let target = origin ?? .current, target.isCurrent else { return }
+            if !BasketPaste.sendToFrontApplication(plainText: false, at: target.point, pid: target.frontPID) {
+                notice.show("请在输入框中打开快捷面板，或在目标位置右键选择「粘贴」。")
+            }
+        case "pinClipboard":
             guard requireEnhancements() else { return }
-            clipboardHistory.show()
+            clipboardHistory.pinCurrentImage()
         case "commands":
             shortcutLibrary.showMenu()
         case let action where ["translatePage", "browserExtensions"].contains(action) || BrowserTool(id: action) != nil:
             performBrowserTool(action, origin: origin)
         default:
             break
+        }
+    }
+
+    private func showQuickSkills(localOnly: Bool, origin: QuickActionOrigin?) {
+        guard origin?.isCurrent != false else { return }
+        if localOnly, let pinned = ai.settings.pinnedLocalSkill {
+            ai.runQuickSkill(pinned.id)
+            return
+        }
+        // NSMenu runs a nested event loop. Recheck both the target and the chosen action.
+        let original = config
+        guard let choice = quickSkillMenu.present(settings: ai.settings, config: original, localOnly: localOnly),
+              origin?.isCurrent != false else { return }
+        switch choice {
+        case .aiPanel: ai.show()
+        case .customize:
+            if localOnly { ai.skillCategory = .local }
+            ai.openSettings?(.skills)
+        case .skill(let skill):
+            guard ai.quickSkills.contains(skill) else { return }
+            ai.runQuickSkill(skill.id)
+        case .system(let id):
+            guard config.systemSkillIDs.contains(id), config.customActions[id] == original.customActions[id] else { return }
+            SystemActionExecutor.execute(actionID: id, config: config) { action in
+                self.performQuickTool(action, origin: origin)
+            }
         }
     }
 
@@ -69,10 +108,6 @@ extension AppState {
         guard let target = origin ?? .current, target.isCurrent,
               BrowserFamily.match(NSWorkspace.shared.frontmostApplication?.bundleIdentifier) != nil else {
             notice.show("请先切回浏览器窗口。")
-            return
-        }
-        if let stroke = config.browserShortcut(id, in: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) {
-            SystemActionExecutor.postKeyStroke(stroke)
             return
         }
         Task { [weak self] in

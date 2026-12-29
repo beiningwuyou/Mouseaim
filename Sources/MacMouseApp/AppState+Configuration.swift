@@ -136,6 +136,8 @@ extension AppState {
             config.keys[selectedButton] = defaults.binding(for: selectedButton)
             if selectedButton == .right {
                 config.preferences.doubleRightClickToCollect = defaults.preferences.doubleRightClickToCollect
+                config.preferences.rightHoldCaptureEnabled = defaults.preferences.rightHoldCaptureEnabled
+                config.preferences.rightDragThreshold = defaults.preferences.rightDragThreshold
             }
         case .menu:
             config.menu[selectedScene] = defaults.menuEntries(for: selectedScene)

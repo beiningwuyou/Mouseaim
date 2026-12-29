@@ -8,6 +8,7 @@ struct GeneralSettingsView: View {
     @ObservedObject var appState: AppState
     @State private var showingResetConfirm = false
     @State private var showDetails = false
+    @State private var diagnostics = false
 
     var body: some View {
         Form {
@@ -19,6 +20,10 @@ struct GeneralSettingsView: View {
                     Text("启用 Mouseaim 增强")
                 }
                 loginItemRow
+                LabeledContent("快速开始") {
+                    Button("使用引导…") { appState.showingGuide = true }
+                    Button("设备诊断…") { diagnostics = true }
+                }
             }
             Section("系统权限") {
                 accessibilityRow
@@ -92,10 +97,12 @@ struct GeneralSettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                PreferenceSlider(title: "长按时长", value: appState.preference(\.holdDelayMs),
+                PreferenceSlider(title: "鼠标长按时长", value: appState.preference(\.holdDelayMs),
+                                 bounds: 200...800, step: 50, unit: " ms")
+                PreferenceSlider(title: "触控板长按时长", value: appState.preference(\.trackpadHoldDelayMs),
                                  bounds: 200...800, step: 50, unit: " ms")
                 Toggle("三指长按打开快捷面板", isOn: appState.preference(\.trackpadPanelEnabled))
-                    .help("在触控板上用三指按住 \(appState.config.preferences.holdDelayMs) 毫秒")
+                    .help("在触控板上用三指按住 \(appState.config.preferences.trackpadHoldDelayMs) 毫秒")
             }
             Section {
                 LabeledContent("设置文件") {
@@ -106,13 +113,14 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $diagnostics) { DeviceDiagnosticsView(appState: appState) }
         .toggleStyle(.switch)
         .onAppear(perform: appState.refreshLoginItem)
         .alert("恢复初始设置？", isPresented: $showingResetConfirm) {
             Button("取消", role: .cancel) {}
             Button("全部还原", role: .destructive, action: appState.resetAllSettings)
         } message: {
-            Text("鼠标和手势、访达菜单、快捷面板、中转站、剪贴板历史开关、自定义动作和应用规则会恢复默认。存档文件、存档偏好、AI 服务和 Skill 会保留。")
+            Text("鼠标和手势、访达菜单、快捷面板、中转站、自定义动作和应用规则会恢复默认。剪贴板历史将关闭，内存记录会清空。存档、排除名单、常用语、AI 服务和文字 Skill 会保留。")
         }
     }
 

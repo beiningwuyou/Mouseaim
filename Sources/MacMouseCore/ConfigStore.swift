@@ -58,11 +58,13 @@ public final class ConfigStore: @unchecked Sendable {
     }
 
     private func upgraded(_ saved: MacMouseConfiguration, importing: Bool) -> MacMouseConfiguration {
-        guard (1...3).contains(saved.schemaVersion) else { return saved }
+        guard (1...4).contains(saved.schemaVersion) else { return saved }
         var result = upgradingMenus(saved)
         // Legacy installations stored the ROG-only default even without a user
         // choice. Adopt shared mappings on upgrade, but honor an explicit import.
-        if !importing { result.preferences.deviceScope = .allExternalMice }
+        if !importing, saved.schemaVersion < 4 { result.preferences.deviceScope = .allExternalMice }
+        // Until schema 5 the old checkbox was ignored and always enabled.
+        result.preferences.doubleRightClickToCollect = true
         result.schemaVersion = MacMouseConfiguration.currentSchemaVersion
         return result
     }

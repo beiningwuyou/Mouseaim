@@ -13,19 +13,14 @@ final class BrowserToolbarTests: XCTestCase {
         XCTAssertEqual(BrowserToolbar.actionID(name: "剪藏", inExtensions: true), BrowserTool("剪藏").id)
     }
 
-    func testUnpinnedShortcutIsBrowserScopedAndRequiresModifier() throws {
+    func testLegacyShortcutCannotExposeAnUnavailableExtension() throws {
         var config = MacMouseConfiguration.default
         let id = BrowserTool("Web Clipper").id
         let chrome = "com.google.Chrome"
         config.browserTools = [id]
-        config.setBrowserShortcut("F", id: id, in: chrome)
-        XCTAssertNil(config.browserShortcut(id, in: chrome))
-        config.setBrowserShortcut("⌘⇧K", id: id, in: chrome)
-        XCTAssertEqual(config.forBrowserWindow([], bundle: chrome).browserRow, [id])
+        config.browserShortcuts = [chrome: [id: "⌘⇧K"]]
+        XCTAssertEqual(config.forBrowserWindow([], bundle: chrome).browserRow, [])
         XCTAssertEqual(config.forBrowserWindow([], bundle: "com.apple.Safari").browserRow, [])
-        XCTAssertNil(config.browserShortcut(id, in: "com.apple.Safari"))
-        config.setBrowserShortcut(nil, id: id, in: chrome)
-        XCTAssertNil(config.browserShortcuts)
     }
 
     func testOnlyCurrentWindowExtensionsAreInRowAndChoicePersists() throws {
@@ -37,9 +32,9 @@ final class BrowserToolbarTests: XCTestCase {
         config.browserTools = [obsidian.id, "url", notion.id, "url", "copy"]
         let saved = try JSONDecoder().decode(MacMouseConfiguration.self, from: JSONEncoder().encode(config))
         let layout = saved.forBrowserWindow([notion]).panelLayout(for: .browser)
-        XCTAssertEqual(layout.tools, ["url", notion.id])
-        XCTAssertTrue(saved.panelLayout(for: .global).tools.isEmpty)
-        XCTAssertTrue(saved.panelLayout(for: .finder).tools.isEmpty)
+        XCTAssertEqual(layout.tools, ["pinClipboard", "paste", "url", notion.id])
+        XCTAssertEqual(saved.panelLayout(for: .global).tools, ActionCatalog.pointerTools)
+        XCTAssertEqual(saved.panelLayout(for: .finder).tools, ActionCatalog.pointerTools)
         XCTAssertEqual(saved.forBrowserWindow([obsidian]).browserRow, [obsidian.id, "url"])
         XCTAssertEqual(BrowserFamily.match("com.google.Chrome"), .chrome)
         XCTAssertNil(BrowserFamily.match("com.google.Chrome.helper"))

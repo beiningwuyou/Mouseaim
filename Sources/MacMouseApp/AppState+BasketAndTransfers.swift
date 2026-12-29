@@ -2,7 +2,7 @@ import Foundation
 import MacMouseCore
 
 extension AppState {
-    var basketAvailable: Bool { config.monitorsBasketClicks }
+    var basketAvailable: Bool { config.preferences.enabled && config.preferences.fileBasketEnabled }
 
     func wireBasket() {
         eventTapController.pinsAtPoint = { [weak screenshotPins] in screenshotPins?.pinsAtPoint($0, window: $1) }
@@ -21,8 +21,8 @@ extension AppState {
         }
         fileBasket.onPasteRequest = { [weak self] in
             guard let self, self.basketAvailable else { return }
-            if !BasketPaste.sendToFrontApplication() {
-                self.notice.show("已复制。请先点入对话框，再点「\(self.fileBasket.pasteLabel)」。")
+            if !BasketPaste.sendToFrontApplication(plainText: self.fileBasket.pasteKind == .text) {
+                self.notice.show(BasketPaste.manualPaste)
             }
         }
         eventTapController.onBasketDrag = { [weak self] in
@@ -56,12 +56,14 @@ extension AppState {
 
     static func connectBasketSources(_ basket: FileBasketController, pins: ScreenshotPins,
                                      history: ClipboardHistory, capture: RegionCapture, enabled: Bool) {
+        pins.recentScreenshots.connect(to: enabled ? basket : nil)
         pins.onImageRevision = { [weak basket] id, data in
             basket?.refreshCollectedImage(data, id: id)
         }
         guard enabled else {
             history.onAddToBasket = nil
             capture.onAddToBasket = nil
+            capture.onAddRecordingToBasket = nil
             basket.onClipboardImage = nil
             return
         }
@@ -82,6 +84,7 @@ extension AppState {
             guard let basket else { return }
             pins?.addToBasket(image, id: id, in: basket)
         }
+        capture.onAddRecordingToBasket = { [weak basket] url in basket?.collect([url]) }
     }
 }
 
@@ -92,7 +95,7 @@ final class BasketReads {
 
     private enum Selection {
         case files([URL])
-        case web(BrowserBasketSelection.Content)
+        case web(BrowserBasketSelection.Outcome)
     }
 
     fileprivate func collect(_ target: BasketRightClick.Target, for state: AppState) {
@@ -116,17 +119,20 @@ final class BasketReads {
                 try Task.checkCancellation()
                 selection = try await read()
                 if case .files(let urls) = selection, urls.isEmpty, !Task.isCancelled {
-                    state?.notice.show("请先选中文件或照片，再双击右键。")
+                    state?.notice.show("请先选中文件或照片，再收集到中转站。")
                 }
             } catch {
-                if !Task.isCancelled { state?.notice.show(error.localizedDescription) }
+                if !Task.isCancelled { state?.notice.show(error.localizedDescription, nearPointer: target.source == .browser) }
                 selection = .files([])
             }
             guard let state, !Task.isCancelled else { return }
             self?.tasks[token] = nil
             switch state.basketAvailable ? selection : .files([]) {
             case .files(let urls): state.fileBasket.finishCollection(token, urls: urls)
-            case .web(let content): state.fileBasket.finishCollection(token, web: content)
+            case .web(.collected(let content)): state.fileBasket.finishCollection(token, web: content)
+            case .web(.opened(let destination)):
+                state.fileBasket.finishCollection(token, urls: [])
+                state.notice.show(destination.rawValue, nearPointer: true)
             }
         }
     }

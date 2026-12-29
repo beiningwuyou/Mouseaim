@@ -46,13 +46,13 @@ public final class RadialPanelOverlayController {
     public func show(
         centeredAt clampedCGCenter: Point2D,
         context: PanelContext,
-        config: MacMouseConfiguration
+        layout: PanelLayout,
+        customActions: [String: CustomAction]
     ) {
-        let layout = config.panelLayout(for: context)
         guard !layout.isEmpty else { dismiss(); return }
         overlayState.context = context
         overlayState.layout = layout
-        overlayState.customActions = config.customActions
+        overlayState.customActions = customActions
         overlayState.highlightedSlot = nil
         overlayState.recording = recording
 
@@ -144,9 +144,10 @@ extension PanelLayout {
         let diameter = RadialWheelMath.defaultPanelDiameter
         let toolHeight = RadialWheelMath.utilityHeight
         let combined = diameter / 2 + RadialWheelMath.utilityTop + toolHeight
+        let stripWidth = Double(tools.count) * RadialWheelMath.utilityWidth
         return hasWheel
-            ? CGSize(width: diameter, height: tools.isEmpty ? diameter : combined)
-            : CGSize(width: Double(tools.count) * RadialWheelMath.utilityWidth, height: toolHeight)
+            ? CGSize(width: max(diameter, stripWidth), height: tools.isEmpty ? diameter : combined)
+            : CGSize(width: stripWidth, height: toolHeight)
     }
 
     var centerOffset: CGFloat {

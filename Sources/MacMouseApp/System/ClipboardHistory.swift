@@ -19,16 +19,26 @@ final class ClipboardHistory: ObservableObject {
         didSet { if !query.isEmpty { updateSearch() } }
     }
     @Published var query = "" {
-        didSet {
-            selectedID = nil
-            updateSearch()
-        }
+        didSet { updateSearch() }
     }
     @Published private var matchedIDs: Set<UUID>?
     @Published private(set) var searching = false
-    @Published var selectedID: UUID?
     @Published var confirmingClear = false
     private let pasteboard: NSPasteboard
+    var pasteboardChangeCount: Int { pasteboard.changeCount }
+    var privacy: PrivacyControls? {
+        didSet {
+            oldValue?.onClipboardBoundary = nil
+            privacy?.onClipboardBoundary = { [weak self] in self?.skipPendingCopy() }
+            if enabled { skipPendingCopy() }
+        }
+    }
+    private let activeApplication: () -> String?
+    private var skippedChange: Int?
+    private var lastApplication: String?
+    private var acceptsCopies: Bool {
+        enabled && (privacy?.allows(.clipboard, app: activeApplication()) ?? true)
+    }
     private var observedChange = 0
     // Track ownership in this process only. Never trust IDs advertised by another app.
     private var currentImage: (id: UUID, change: Int)?
@@ -36,14 +46,55 @@ final class ClipboardHistory: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private let searchWorker = ClipboardSearch()
     private var panel: ClipboardPanel?
+    private var pasteTarget: BasketPaste.Target?
+    private var pendingPaste: Task<Void, Never>?
 
-    init(pasteboard: NSPasteboard = .general) {
+    init(pasteboard: NSPasteboard = .general,
+         activeApplication: @escaping () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) {
         self.pasteboard = pasteboard
+        self.activeApplication = activeApplication
+    }
+
+    private func skipPendingCopy() {
+        guard enabled else { return }
+        let change = pasteboard.changeCount
+        reconcileRestoration(change)
+        if observedChange != change { currentImage = nil }
+        observedChange = change
+        skippedChange = change
+    }
+
+    // NSPasteboard does not identify the copying application. Suppress pending
+    // generations on both edges of a switch, even between two 400 ms polls.
+    @objc private func activated(_ note: Notification) {
+        let app = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+        applicationChanged(to: app)
+    }
+
+    func applicationChanged(to app: String?) {
+        defer { lastApplication = app }
+        guard let privacy, !privacy.clipboardExclusions.isEmpty else { return }
+        if !privacy.allows(.clipboard, app: lastApplication) || !privacy.allows(.clipboard, app: app) {
+            skipPendingCopy()
+        }
     }
 
     func imageID(atChange change: Int) -> UUID? {
+        reconcileRestoration(change)
         guard let currentImage, currentImage.change == change, pasteboard.changeCount == change else { return nil }
         return currentImage.id
+    }
+
+    // A user can resume editing a pin before the next poll, even with history off.
+    private func reconcileRestoration(_ change: Int) {
+        guard observedChange != change, pasteboard.changeCount == change else { return }
+        var previous = change
+        while let restored = TemporaryTextPaste.previousChange(for: pasteboard, change: previous),
+              restored < previous {
+            previous = restored
+            if currentImage?.change == previous { currentImage?.change = change }
+            if observedChange == previous { observedChange = change; break }
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -51,6 +102,15 @@ final class ClipboardHistory: ObservableObject {
         self.enabled = enabled
         monitor?.cancel()
         monitor = nil
+        if pasteboard.name == .general {
+            let center = NSWorkspace.shared.notificationCenter
+            center.removeObserver(self, name: NSWorkspace.didActivateApplicationNotification, object: nil)
+            if enabled {
+                lastApplication = activeApplication()
+                center.addObserver(self, selector: #selector(activated(_:)),
+                                   name: NSWorkspace.didActivateApplicationNotification, object: nil)
+            }
+        }
         guard enabled else {
             dismiss()
             clear()
@@ -80,18 +140,23 @@ final class ClipboardHistory: ObservableObject {
 
     func recordChanges() {
         guard enabled else { return }
+        if let until = privacy?.pausedUntil, until <= Date() { privacy?.resume() }
+        guard acceptsCopies else { skipPendingCopy(); return }
         let change = pasteboard.changeCount
+        reconcileRestoration(change)
         guard change != observedChange else {
             if panel != nil && needsPermission { checkPermission() }
             return
         }
+        // Temporary editor pastes aren't new copies.
+        guard !TemporaryTextPaste.isTemporary(pasteboard, change: change) else { return }
         observedChange = change
         currentImage = nil
         checkPermission()
         guard !needsPermission else { return }
         let content = autoreleasepool { Self.readContent(from: pasteboard) }
         checkPermission()
-        guard enabled, pasteboard.changeCount == change, let content else { return }
+        guard acceptsCopies, pasteboard.changeCount == change, let content else { return }
         if case .text(let text) = content {
             let isNew = !buffer.entries.contains { $0.content == content }
             if buffer.insert(content) != nil, isNew { onArchiveText?(text) }
@@ -174,13 +239,15 @@ final class ClipboardHistory: ObservableObject {
                                              width: size.width, height: size.height)
         guard write(content, ifUnchanged: stamp) else { return false }
         currentImage = (id, observedChange)
-        if enabled { buffer.insert(content, screenshotID: id) }
+        if acceptsCopies { buffer.insert(content, screenshotID: id) }
+        else { skippedChange = observedChange }
         return true
     }
 
     /// If new pixels cannot be encoded, don't leave an unredacted revision
     /// available for pasting. Never clear something the user copied since.
     func invalidateScreenshot(id: UUID) {
+        reconcileRestoration(pasteboard.changeCount)
         buffer.updateScreenshot(id, content: nil)
         guard let owner = currentImage, owner.id == id else { return }
         currentImage = nil
@@ -190,6 +257,7 @@ final class ClipboardHistory: ObservableObject {
     /// An edit updates only its own history row and pasteboard generation. A newer
     /// copy by the user wins even if the history poll hasn't observed it yet.
     func updateScreenshot(id: UUID, png: Data) {
+        reconcileRestoration(pasteboard.changeCount)
         let owned = currentImage?.id == id && currentImage?.change == pasteboard.changeCount
         guard owned || buffer.entries.contains(where: { $0.screenshotID == id }) else { return }
         guard let size = Self.imageSize(png, requirePNG: true) else {
@@ -199,7 +267,7 @@ final class ClipboardHistory: ObservableObject {
         }
         let content = ClipboardContent.image(data: png, type: UTType.png.identifier,
                                              width: size.width, height: size.height)
-        if enabled { buffer.updateScreenshot(id, content: content) }
+        if enabled { buffer.updateScreenshot(id, content: acceptsCopies ? content : nil) }
         guard owned, let stamp = currentImage?.change else { return }
         guard write(content, ifUnchanged: stamp) else {
             if stamp == pasteboard.changeCount { invalidateScreenshot(id: id) }
@@ -214,7 +282,7 @@ final class ClipboardHistory: ObservableObject {
         guard enabled, pasteboard.changeCount == change else { return }
         observedChange = change
         currentImage = nil
-        buffer.insert(.text(text))
+        if acceptsCopies { buffer.insert(.text(text)) }
     }
 
     /// RegionRecorder already writes a file URL. Insert synchronously so a quick
@@ -225,7 +293,7 @@ final class ClipboardHistory: ObservableObject {
             observedChange = pasteboard.changeCount
             currentImage = nil
         }
-        if enabled { buffer.insert(.files([url])) }
+        if acceptsCopies { buffer.insert(.files([url])) }
     }
 
     func pin(_ entry: Entry) {
@@ -241,6 +309,7 @@ final class ClipboardHistory: ObservableObject {
 
     func pinCurrentImage() {
         let stamp = pasteboard.changeCount
+        reconcileRestoration(stamp)
         guard let onPin, let content = Self.readContent(from: pasteboard),
               let image = Self.decodedImage(content), pasteboard.changeCount == stamp else {
             onFeedback?("剪贴板中没有可贴出的图片。")
@@ -252,7 +321,7 @@ final class ClipboardHistory: ObservableObject {
             id = buffer.bindImage(id: owner.id) ?? owner.id
         } else {
             id = UUID()
-            if enabled { buffer.insert(content, screenshotID: id) }
+            if acceptsCopies, skippedChange != stamp { buffer.insert(content, screenshotID: id) }
         }
         currentImage = (id, stamp)
         observedChange = stamp
@@ -283,15 +352,28 @@ final class ClipboardHistory: ObservableObject {
         }
     }
 
-    func copy(_ entry: Entry) {
-        guard enabled, !searching, buffer.entries.contains(where: { $0.id == entry.id }),
-              write(entry.content) else { return }
+    func copy(_ entry: Entry) { copy(entry, paste: false) }
+
+    func copy(_ entry: Entry, paste: Bool) {
+        // The row may have been redacted while the list was visible.
+        guard enabled, !searching, let live = buffer.entries.first(where: { $0.id == entry.id }),
+              write(live.content) else { return }
+        let target = pasteTarget
+        let stamp = observedChange
         dismiss()
-        if let fresh = buffer.insert(entry.content, screenshotID: entry.screenshotID),
-           case .image = fresh.content {
-            currentImage = (fresh.screenshotID ?? fresh.id, observedChange)
+        let copied = acceptsCopies ? buffer.insert(live.content, screenshotID: live.screenshotID) : live
+        if let copied, case .image = copied.content {
+            // A later redaction must replace our own pasteboard image even
+            // while history is paused. Reuse the old row without re-inserting.
+            currentImage = (copied.screenshotID ?? copied.id, observedChange)
         }
-        onFeedback?("已复制，可右键粘贴。")
+        if paste {
+            let plainText = if case .text = live.content { true } else { false }
+            pendingPaste = BasketPaste.afterDismissal(into: target, pasteboard: pasteboard, stamp: stamp,
+                                                       plainText: plainText, feedback: onFeedback)
+        } else {
+            onFeedback?("已复制，可右键粘贴。")
+        }
     }
 
     private func write(_ content: ClipboardContent, ifUnchanged stamp: Int? = nil) -> Bool {
@@ -335,8 +417,20 @@ final class ClipboardHistory: ObservableObject {
 
     func remove(_ entry: Entry) {
         buffer.remove(id: entry.id)
-        if selectedID == entry.id { selectedID = nil }
         if buffer.entries.isEmpty { confirmingClear = false }
+    }
+
+    func recentIDs(minutes: Int?, now: Date = Date()) -> Set<UUID> {
+        let cutoff = minutes.map { now.addingTimeInterval(-Double($0) * 60) } ?? .distantPast
+        return Set(buffer.entries.lazy.filter { $0.date >= cutoff }.map(\.id))
+    }
+
+    func removeHistory(ids: Set<UUID>) {
+        // Only delete rows included in the confirmation, never a newer copy.
+        var next = buffer
+        for id in ids { next.remove(id: id) }
+        buffer = next
+        if buffer.entries.isEmpty { resetSearch() }
     }
 
     func clear() {
@@ -353,7 +447,6 @@ final class ClipboardHistory: ObservableObject {
 
     private func resetSearch() {
         query = ""
-        selectedID = nil
         confirmingClear = false
     }
 
@@ -364,7 +457,11 @@ final class ClipboardHistory: ObservableObject {
         return CGSize(width: 432, height: min(448, max(236, height) + (needsPermission ? 42 : 0)))
     }
 
-    func show() {
+    func show() { show(at: nil) }
+
+    func show(at origin: CGPoint?) {
+        pendingPaste?.cancel()
+        pendingPaste = nil
         if let panel {
             panel.makeKeyAndOrderFront(nil)
             return
@@ -379,6 +476,7 @@ final class ClipboardHistory: ObservableObject {
         guard let bounds = screen?.visibleFrame else { return }
         let frame = PalettePlacement.placement(near: point, avoiding: nil, size: panelSize,
                                                in: bounds, minimumHeight: 280)
+        pasteTarget = pasteboard.name == .general ? BasketPaste.capture(at: origin) : nil
         let panel = ClipboardPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                                    backing: .buffered, defer: false)
         panel.history = self
@@ -400,29 +498,15 @@ final class ClipboardHistory: ObservableObject {
     }
 
     func dismiss() {
+        pendingPaste?.cancel()
+        pendingPaste = nil
+        pasteTarget = nil
         guard let current = panel else { return }
         panel = nil
         current.history = nil
         current.orderOut(nil)
         current.contentView = nil
         resetSearch()
-    }
-
-    fileprivate func handleKey(_ code: UInt16) -> Bool {
-        if code == 53 {
-            dismiss()
-            return true
-        }
-        guard enabled, !confirmingClear, !searching, [125, 126, 36, 76].contains(code) else { return false }
-        let rows = results
-        guard !rows.isEmpty else { return false }
-        let index = rows.firstIndex { $0.id == selectedID } ?? 0
-        switch code {
-        case 125: selectedID = rows[min(rows.count - 1, index + 1)].id
-        case 126: selectedID = rows[max(0, index - 1)].id
-        default: copy(rows[index])
-        }
-        return true
     }
 }
 
@@ -446,15 +530,6 @@ private final class ClipboardPanel: NSPanel {
     override func resignKey() {
         super.resignKey()
         history?.dismiss()
-    }
-
-    override func sendEvent(_ event: NSEvent) {
-        // Let the input method consume arrows, Return and Escape while composing.
-        if event.type == .keyDown,
-           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-           (firstResponder as? NSTextView)?.hasMarkedText() != true,
-           history?.handleKey(event.keyCode) == true { return }
-        super.sendEvent(event)
     }
 }
 

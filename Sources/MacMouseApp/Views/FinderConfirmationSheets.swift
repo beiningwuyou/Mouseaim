@@ -11,7 +11,7 @@ public struct CustomActionConfirmContext: Equatable {
 }
 
 /// Secondary confirmation sheet for configured custom actions invoked from FinderSync.
-/// Prevents untrusted external handoffs from auto-sending keystrokes or running commands without user approval.
+/// Prevents untrusted external handoffs from running commands without user approval.
 struct CustomActionConfirmSheet: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -48,19 +48,14 @@ struct CustomActionConfirmSheet: View {
                 }
                 .frame(height: CGFloat(min(4, paths.count)) * 32 + 8)
             }
-            if context.action.type == .shortcut {
-                Text("确认后将切回访达，再发送此快捷键。")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
                 Button("确认执行") {
                     dismiss()
                     appState.executeConfirmedFinderCustomAction(context)
                 }
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(22)
@@ -152,11 +147,11 @@ struct OpenWithAppSheet: View {
             HStack {
                 Button("选择其他应用…", action: chooseOtherApplication)
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
                 Button("打开") {
                     if let selectedApp { openWith(appURL: selectedApp) }
                 }
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
                 .disabled(selectedApp == nil)
             }
         }
@@ -213,7 +208,7 @@ struct CopyContentConfirmSheet: View {
             }
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
                 Button("复制") {
                     do {
                         let text = try FinderFileOperations.readTextContent(of: fileURL)
@@ -224,7 +219,7 @@ struct CopyContentConfirmSheet: View {
                     }
                     dismiss()
                 }
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(22)

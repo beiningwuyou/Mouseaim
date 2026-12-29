@@ -9,7 +9,7 @@ public enum SettingsSection: String, CaseIterable, Codable, Sendable, Identifiab
     case library
     case rules
     case aiServices, skills
-    case basket, clipboard, capture, recording
+    case basket, clipboard, phrases, capture, recording, privacy
 
     public var id: String { rawValue }
 
@@ -21,8 +21,10 @@ public enum SettingsSection: String, CaseIterable, Codable, Sendable, Identifiab
         case .menu: return "访达右键菜单"
         case .basket: return "中转站"
         case .clipboard: return "剪贴板"
+        case .phrases: return "常用语"
         case .capture: return "截图与贴图"
         case .recording: return "屏幕录制"
+        case .privacy: return "隐私与数据"
         case .panel: return "快捷面板"
         case .library: return "动作库"
         case .rules: return "应用规则"
@@ -39,8 +41,10 @@ public enum SettingsSection: String, CaseIterable, Codable, Sendable, Identifiab
         case .menu: return "list.bullet.rectangle"
         case .basket: return "tray.full"
         case .clipboard: return "clipboard"
+        case .phrases: return "text.quote"
         case .capture: return "camera.viewfinder"
         case .recording: return "record.circle"
+        case .privacy: return "hand.raised"
         case .panel: return "circle.hexagongrid"
         case .library: return "command"
         case .rules: return "macwindow"
@@ -181,6 +185,11 @@ public enum PanelContext: String, CaseIterable, Codable, Sendable, Identifiable 
     case browser
     case global
 
+    static func automatic(_ identifier: String?) -> Self {
+        if identifier?.lowercased() == "com.apple.finder" { return .finder }
+        return BrowserFamily.match(identifier) == nil ? .global : .browser
+    }
+
     public var id: String { rawValue }
 
     public var title: String {
@@ -207,6 +216,8 @@ public enum MenuLevel: String, CaseIterable, Codable, Sendable, Identifiable {
 }
 
 public enum CustomActionType: String, CaseIterable, Codable, Sendable, Identifiable {
+    // Decode legacy actions for export and removal, but never offer or execute them.
+    public static let allCases: [CustomActionType] = [.openApp, .appleShortcut, .openURL]
     case shortcut = "键盘快捷键"
     case openApp = "打开应用"
     case appleShortcut = "快捷指令"
@@ -216,7 +227,7 @@ public enum CustomActionType: String, CaseIterable, Codable, Sendable, Identifia
 
     public var placeholder: String {
         switch self {
-        case .shortcut: return "例如 ⌘⇧S"
+        case .shortcut: return "旧动作已停用"
         case .openApp: return "应用名称，例如 Visual Studio Code"
         case .appleShortcut: return "快捷指令名称"
         case .openURL: return "https://…"
@@ -252,10 +263,13 @@ public struct ActionDescriptor: Equatable, Sendable, Identifiable {
 public enum ActionCatalog {
     /// The shared panel stays independent of Finder selections and per-app wheels.
     public static let dailyToolIDs = [
-        "organize", "quickSkills", "ai", "commands", "fullScreenshot", "fullRecord",
+        "organize", "quickSkills", "phrases", "commands", "fullScreenshot", "fullRecord",
         "pageOCR", "translateArea", "translateObject", "clipboard"
     ]
-    public static let quickToolIDs = Set(dailyToolIDs + ["snip", "record", "translatePage", "browserExtensions"])
+    // Put these below the shared wheel unless the user moved them into a sector.
+    public static let pointerTools = ["pinClipboard", "paste"]
+    public static let sharedToolChoices = dailyToolIDs + ["ai", "localSkill"] + pointerTools
+    public static let quickToolIDs = Set(sharedToolChoices + ["screen", "snip", "record", "translatePage", "browserExtensions"])
 
     public static let builtInList: [ActionDescriptor] = [
         .init(id: "native", title: "系统默认", symbolName: "computermouse"),
@@ -282,7 +296,10 @@ public enum ActionCatalog {
         .init(id: "browserExtensions", title: "扩展列表", symbolName: "puzzlepiece.extension"),
         .init(id: "translatePage", title: "翻译网页", symbolName: "globe"),
         .init(id: "ai", title: "AI 浮动面板", shortTitle: "AI 面板", symbolName: "sparkles"),
+        .init(id: "phrases", title: "常用 Prompt", symbolName: "text.quote", hasSubmenuHint: true),
+        .init(id: "localSkill", title: "本机处理", symbolName: "text.badge.plus"),
         .init(id: "clipboard", title: "剪贴板历史", shortTitle: "剪贴板", symbolName: "clipboard"),
+        .init(id: "pinClipboard", title: "贴出剪贴板图片", shortTitle: "贴图", symbolName: "pin"),
         .init(id: "search", title: "聚焦搜索", symbolName: "magnifyingglass"),
         .init(id: "copy", title: "复制", symbolName: "doc.on.doc"),
         .init(id: "paste", title: "粘贴", symbolName: "doc.on.clipboard"),
@@ -332,9 +349,8 @@ public enum ActionCatalog {
         if let tool = BrowserTool(id: id) {
             return ActionDescriptor(id: id, title: tool.name, shortTitle: tool.shortName, symbolName: "puzzlepiece.extension")
         }
-        if id.hasPrefix("kbd-") {
-            let combo = String(id.dropFirst(4))
-            return ActionDescriptor(id: id, title: combo, shortTitle: combo, symbolName: "keyboard")
+        if id.hasPrefix("kbd-") || customActions[id]?.type == .shortcut {
+            return ActionDescriptor(id: id, title: "旧动作已停用", shortTitle: "已停用", symbolName: "nosign")
         }
         if let builtIn = builtInByID[id] {
             return builtIn
@@ -350,7 +366,7 @@ public enum ActionCatalog {
         excluding: Set<String> = []
     ) -> [String] {
         let excluded = excluding.union(["spaces", "pan", "dirs", "native", "none", "region"])
-        let customIDs = customActions.keys.sorted()
+        let customIDs = customActions.keys.filter { !($0.hasPrefix("kbd-")) && customActions[$0]?.type != .shortcut }.sorted()
         let builtIns = builtInList.map(\.id)
         return (customIDs + builtIns).filter { !excluded.contains($0) }
     }
@@ -364,6 +380,13 @@ public struct KeyBinding: Codable, Equatable, Sendable {
     public var right: String
     public var up: String
     public var down: String
+    // Legacy `up` belongs to direct drag gestures. Enabling a hold shortcut
+    // must never silently reactivate an old vertical drag assignment.
+    private var holdUpAction: String?
+    public var holdUp: String {
+        get { holdUpAction ?? "none" }
+        set { holdUpAction = newValue == "none" ? nil : newValue }
+    }
     // Keep older configurations and exports decodable. Each button retains
     // its own sensitivity when switching between drag actions.
     private var swipeSpeedPercent: Int?
@@ -379,7 +402,8 @@ public struct KeyBinding: Codable, Equatable, Sendable {
         left: String = "prev",
         right: String = "next",
         up: String = "none",
-        down: String = "none"
+        down: String = "none",
+        holdUp: String = "none"
     ) {
         self.click = click
         self.hold = hold
@@ -388,6 +412,7 @@ public struct KeyBinding: Codable, Equatable, Sendable {
         self.right = right
         self.up = up
         self.down = down
+        self.holdUp = holdUp
     }
 
     public func action(for direction: GestureDirection) -> String {
@@ -409,7 +434,7 @@ public struct KeyBinding: Codable, Equatable, Sendable {
     }
 
     public var isPureNative: Bool {
-        click == "native" && hold == "none" && drag == "native"
+        click == "native" && hold == "none" && drag == "native" && holdUp == "none"
     }
 
     public var usesDesktopSwipe: Bool {
@@ -455,17 +480,22 @@ public struct AppRule: Codable, Equatable, Sendable, Identifiable {
     public var id: String
     public var name: String
     public var bundleIdentifier: String?
-    public var profile: PanelContext
-    public var gestureEnabled: Bool
-    public var scrollEnabled: Bool
+    // Missing overrides inherit current settings, including automatic browser detection.
+    public var profile: PanelContext?
+    public var gestureEnabled: Bool?
+    public var scrollEnabled: Bool?
+    public var doubleRightClickToCollect: Bool?
+    public var rightHoldCaptureEnabled: Bool?
 
     public init(
         id: String = UUID().uuidString,
         name: String,
         bundleIdentifier: String? = nil,
-        profile: PanelContext,
-        gestureEnabled: Bool = true,
-        scrollEnabled: Bool = true
+        profile: PanelContext? = nil,
+        gestureEnabled: Bool? = nil,
+        scrollEnabled: Bool? = nil,
+        doubleRightClickToCollect: Bool? = nil,
+        rightHoldCaptureEnabled: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -473,6 +503,57 @@ public struct AppRule: Codable, Equatable, Sendable, Identifiable {
         self.profile = profile
         self.gestureEnabled = gestureEnabled
         self.scrollEnabled = scrollEnabled
+        self.doubleRightClickToCollect = doubleRightClickToCollect
+        self.rightHoldCaptureEnabled = rightHoldCaptureEnabled
+    }
+
+    public mutating func copyOverrides(from source: AppRule?) {
+        profile = source?.profile
+        gestureEnabled = source?.gestureEnabled
+        scrollEnabled = source?.scrollEnabled
+        doubleRightClickToCollect = source?.doubleRightClickToCollect
+        rightHoldCaptureEnabled = source?.rightHoldCaptureEnabled
+    }
+
+    // The previous release requires all three legacy values. Keep the configuration
+    // readable after a rollback, while remembering which fields follow global settings.
+    private enum CodingKeys: CodingKey {
+        case id, name, bundleIdentifier, profile, gestureEnabled, scrollEnabled
+        case inheritsProfile, inheritsGestures, inheritsScrolling
+        case doubleRightClickToCollect, rightHoldCaptureEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        bundleIdentifier = try c.decodeIfPresent(String.self, forKey: .bundleIdentifier)
+        if try c.decodeIfPresent(Bool.self, forKey: .inheritsProfile) != true {
+            profile = try c.decodeIfPresent(PanelContext.self, forKey: .profile)
+        }
+        if try c.decodeIfPresent(Bool.self, forKey: .inheritsGestures) != true {
+            gestureEnabled = try c.decodeIfPresent(Bool.self, forKey: .gestureEnabled)
+        }
+        if try c.decodeIfPresent(Bool.self, forKey: .inheritsScrolling) != true {
+            scrollEnabled = try c.decodeIfPresent(Bool.self, forKey: .scrollEnabled)
+        }
+        doubleRightClickToCollect = try c.decodeIfPresent(Bool.self, forKey: .doubleRightClickToCollect)
+        rightHoldCaptureEnabled = try c.decodeIfPresent(Bool.self, forKey: .rightHoldCaptureEnabled)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(bundleIdentifier, forKey: .bundleIdentifier)
+        try c.encode(profile ?? .automatic(bundleIdentifier), forKey: .profile)
+        try c.encode(gestureEnabled ?? true, forKey: .gestureEnabled)
+        try c.encode(scrollEnabled ?? true, forKey: .scrollEnabled)
+        if profile == nil { try c.encode(true, forKey: .inheritsProfile) }
+        if gestureEnabled == nil { try c.encode(true, forKey: .inheritsGestures) }
+        if scrollEnabled == nil { try c.encode(true, forKey: .inheritsScrolling) }
+        try c.encodeIfPresent(doubleRightClickToCollect, forKey: .doubleRightClickToCollect)
+        try c.encodeIfPresent(rightHoldCaptureEnabled, forKey: .rightHoldCaptureEnabled)
     }
 }
 
@@ -506,12 +587,18 @@ public struct MacMousePreferences: Codable, Equatable, Sendable {
     public var scrollInertia: Int
     public var reverseScroll: Bool
     public var holdDelayMs: Int
+    public var trackpadHoldDelayMs: Int
     public var trackpadPanelEnabled: Bool
     public var dragThresholdPx: Int
     public var launchAtLogin: Bool
     public var clipboardHistoryEnabled: Bool
     public var fileBasketEnabled = true
     public var doubleRightClickToCollect = true
+    public var rightHoldCaptureEnabled = true
+    // Distance in logical screen points. Preserve the original five-point drag boundary.
+    public var rightDragThreshold = 5
+    public var collectButton: BasketDragButton = .off
+    public var collectionSources = Set(BasketSource.allCases)
     public var basketDragButton: BasketDragButton = .back
     public var shakeToShowBasket = false
     public var copyScreenshotImmediately: Bool
@@ -526,10 +613,11 @@ public struct MacMousePreferences: Codable, Equatable, Sendable {
         scrollInertia: Int = 38,
         reverseScroll: Bool = false,
         holdDelayMs: Int = 350,
+        trackpadHoldDelayMs: Int? = nil,
         trackpadPanelEnabled: Bool = true,
         dragThresholdPx: Int = 22,
         launchAtLogin: Bool = false,
-        clipboardHistoryEnabled: Bool = true,
+        clipboardHistoryEnabled: Bool = false,
         copyScreenshotImmediately: Bool = true,
         enabled: Bool = true,
         lastSection: SettingsSection = .keys
@@ -541,6 +629,7 @@ public struct MacMousePreferences: Codable, Equatable, Sendable {
         self.scrollInertia = scrollInertia
         self.reverseScroll = reverseScroll
         self.holdDelayMs = holdDelayMs
+        self.trackpadHoldDelayMs = trackpadHoldDelayMs ?? holdDelayMs
         self.trackpadPanelEnabled = trackpadPanelEnabled
         self.dragThresholdPx = dragThresholdPx
         self.launchAtLogin = launchAtLogin
@@ -554,7 +643,8 @@ public struct MacMousePreferences: Codable, Equatable, Sendable {
         case finish, deviceScope, smoothScroll, scrollSpeed, scrollInertia
         case reverseScroll, holdDelayMs, trackpadPanelEnabled, dragThresholdPx, launchAtLogin, enabled, lastSection
         case clipboardHistoryEnabled, copyScreenshotImmediately, fileBasketEnabled, basketDragButton, shakeToShowBasket
-        case doubleRightClickToCollect
+        case doubleRightClickToCollect, rightHoldCaptureEnabled, trackpadHoldDelayMs, rightDragThreshold
+        case collectButton, collectionSources
     }
 
     public init(from decoder: Decoder) throws {
@@ -566,12 +656,18 @@ public struct MacMousePreferences: Codable, Equatable, Sendable {
         scrollInertia = try c.decodeIfPresent(Int.self, forKey: .scrollInertia) ?? 38
         reverseScroll = try c.decodeIfPresent(Bool.self, forKey: .reverseScroll) ?? false
         holdDelayMs = try c.decodeIfPresent(Int.self, forKey: .holdDelayMs) ?? 350
+        trackpadHoldDelayMs = try c.decodeIfPresent(Int.self, forKey: .trackpadHoldDelayMs) ?? holdDelayMs
         trackpadPanelEnabled = try c.decodeIfPresent(Bool.self, forKey: .trackpadPanelEnabled) ?? true
         dragThresholdPx = try c.decodeIfPresent(Int.self, forKey: .dragThresholdPx) ?? 22
         launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        // Only legacy configurations without this field used opt-out history.
         clipboardHistoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardHistoryEnabled) ?? true
         fileBasketEnabled = try c.decodeIfPresent(Bool.self, forKey: .fileBasketEnabled) ?? true
-        doubleRightClickToCollect = true
+        doubleRightClickToCollect = try c.decodeIfPresent(Bool.self, forKey: .doubleRightClickToCollect) ?? true
+        rightHoldCaptureEnabled = try c.decodeIfPresent(Bool.self, forKey: .rightHoldCaptureEnabled) ?? true
+        rightDragThreshold = try c.decodeIfPresent(Int.self, forKey: .rightDragThreshold) ?? 5
+        collectButton = try c.decodeIfPresent(BasketDragButton.self, forKey: .collectButton) ?? .off
+        collectionSources = try c.decodeIfPresent(Set<BasketSource>.self, forKey: .collectionSources) ?? Set(BasketSource.allCases)
         basketDragButton = try c.decodeIfPresent(BasketDragButton.self, forKey: .basketDragButton) ?? .back
         shakeToShowBasket = try c.decodeIfPresent(Bool.self, forKey: .shakeToShowBasket) ?? false
         copyScreenshotImmediately = try c.decodeIfPresent(Bool.self, forKey: .copyScreenshotImmediately) ?? true
@@ -607,7 +703,7 @@ public struct PanelLayout: Equatable, Sendable {
 }
 
 public struct MacMouseConfiguration: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 4
+    public static let currentSchemaVersion = 5
 
     public var schemaVersion: Int
     public var keys: [MouseButtonID: KeyBinding]
@@ -618,6 +714,7 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
     // Explicit shared tool orders migrate from the old strip to the wheel.
     private var appPanelsEnabled: Bool?
     private var sharedToolIDs: [String]?
+    private var systemSkillActionIDs: [String]?
     public var browserTools: [String]?
     public var browserShortcuts: [String: [String: String]]?
     public static let browserDefaults = ["translatePage", "url", "browserExtensions"]
@@ -634,6 +731,46 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
         set { appPanelsEnabled = newValue ? true : nil }
     }
 
+    /// These commands can run from a menu without a Finder selection or an AI session.
+    public static let systemSkillBuiltIns = [
+        "search", "mission", "desk", "expose", "prev", "next",
+        "fileBasket", "favorites", "snip", "pageOCR", "translateArea", "translateObject"
+    ]
+
+    public var systemSkillIDs: [String] {
+        get { normalizedSystemSkills(systemSkillActionIDs ?? []) }
+        set {
+            let ids = normalizedSystemSkills(newValue)
+            systemSkillActionIDs = ids.isEmpty ? nil : ids
+        }
+    }
+
+    public func supportsSystemSkill(_ id: String) -> Bool {
+        if ActionCatalog.builtInByID[id] != nil {
+            // An imported custom action must not shadow a built-in title.
+            return customActions[id] == nil && Self.systemSkillBuiltIns.contains(id)
+        }
+        guard !id.isEmpty, !id.hasPrefix("kbd-"), BrowserTool(id: id) == nil,
+              let action = customActions[id], action.id == id,
+              !action.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let target = action.target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, target.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
+        switch action.type {
+        case .shortcut: return false
+        case .openApp: return !target.contains("/")
+        case .appleShortcut: return !target.hasPrefix("-")
+        case .openURL:
+            guard let url = URL(string: target), let scheme = url.scheme?.lowercased(),
+                  let host = url.host, !host.isEmpty else { return false }
+            return scheme == "https" || scheme == "http"
+        }
+    }
+
+    private func normalizedSystemSkills(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        return ids.filter { seen.insert($0).inserted && supportsSystemSkill($0) }
+    }
+
     public var sharedTools: [String] {
         get { sharedToolIDs.map(normalizedSharedTools) ?? ActionCatalog.dailyToolIDs }
         set {
@@ -644,7 +781,7 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
 
     private func normalizedSharedTools(_ ids: [String]) -> [String] {
         let valid = ids.filter { id in
-            ActionCatalog.dailyToolIDs.contains(id) ||
+            ActionCatalog.sharedToolChoices.contains(id) ||
                 (ActionCatalog.builtInByID[id] == nil && !id.hasPrefix("kbd-") && customActions[id]?.type == .appleShortcut)
         }
         var seen = Set<String>()
@@ -702,9 +839,9 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
             ],
             preferences: MacMousePreferences(),
             rules: [
-                AppRule(id: "rule-finder", name: "访达", bundleIdentifier: "com.apple.finder", profile: .finder, gestureEnabled: true, scrollEnabled: true),
-                AppRule(id: "rule-safari", name: "Safari 浏览器", bundleIdentifier: "com.apple.Safari", profile: .browser, gestureEnabled: true, scrollEnabled: true),
-                AppRule(id: "rule-chrome", name: "Google Chrome", bundleIdentifier: "com.google.Chrome", profile: .browser, gestureEnabled: true, scrollEnabled: true)
+                AppRule(id: "rule-finder", name: "访达", bundleIdentifier: "com.apple.finder"),
+                AppRule(id: "rule-safari", name: "Safari 浏览器", bundleIdentifier: "com.apple.Safari"),
+                AppRule(id: "rule-chrome", name: "Google Chrome", bundleIdentifier: "com.google.Chrome")
             ],
             customActions: [:],
             renamePreset: RenamePreset()
@@ -712,12 +849,13 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
     }
 
     /// Normalize exports from configurable button versions at the storage and event-tap boundaries.
-    /// Only the current horizontal gesture layout carries editable middle-button actions.
-    /// Do not reactivate legacy panning, vertical gestures or hidden side-button holds.
+    /// Keep hold-then-up independent from obsolete vertical drags and side-button holds.
     public func applyingMousePolicy() -> Self {
         var result = self
         result.preferences.finish = .moon
-        result.preferences.doubleRightClickToCollect = true
+        result.preferences.holdDelayMs = min(800, max(200, preferences.holdDelayMs))
+        result.preferences.trackpadHoldDelayMs = min(800, max(200, preferences.trackpadHoldDelayMs))
+        if ![5, 8, 12].contains(preferences.rightDragThreshold) { result.preferences.rightDragThreshold = 5 }
         result.keys = Self.default.keys
         let middle = binding(for: .middle)
         result.keys[.middle]?.desktopSpeed = middle.desktopSpeed
@@ -725,12 +863,14 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
             func valid(_ id: String) -> Bool { id == "none" || supportsPanelAction(id) }
             if middle.click == "native" || valid(middle.click) { result.keys[.middle]?.click = middle.click }
             if middle.hold == "panel" || valid(middle.hold) { result.keys[.middle]?.hold = middle.hold }
+            if valid(middle.holdUp) { result.keys[.middle]?.holdUp = middle.holdUp }
             if valid(middle.left) { result.keys[.middle]?.left = middle.left }
             if valid(middle.right) { result.keys[.middle]?.right = middle.right }
         }
         for side in [MouseButtonID.front, .back] {
             let click = binding(for: side).click
-            if !["panel", "region", "spaces", "pan", "dirs"].contains(click) {
+            if !click.hasPrefix("kbd-"), customActions[click]?.type != .shortcut,
+               !["panel", "region", "spaces", "pan", "dirs"].contains(click) {
                 result.keys[side]?.click = click
             }
         }
@@ -753,7 +893,7 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
 
     private func supportsPanelAction(_ id: String) -> Bool {
         if ["none", "native", "panel", "spaces", "dirs", "region", "pan"].contains(id) { return false }
-        if id.hasPrefix("kbd-") { return ShortcutParser.parse(id) != nil }
+        if id.hasPrefix("kbd-") || customActions[id]?.type == .shortcut { return false }
         return ActionCatalog.builtInByID[id] != nil || customActions[id] != nil
     }
 
@@ -772,13 +912,27 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
 
     public func panelLayout(for context: PanelContext) -> PanelLayout {
         if !usesAppPanels {
-            return PanelLayout(slots: sharedTools, tools: context == .browser ? browserRow : [], sharedWheel: true)
+            let slots = sharedTools
+            let mouseTools = slots.isEmpty ? [] : ActionCatalog.pointerTools.filter { !slots.contains($0) }
+            return PanelLayout(slots: slots, tools: mouseTools + (context == .browser ? browserRow : []), sharedWheel: true)
         }
         let options = panelOptions(for: context)
         let visible: [String] = wheelSlots(for: context).enumerated().map { index, id in
             options.showWheel && !options.hiddenSlots.contains(index) && supportsPanelAction(id) ? id : "none"
         }
         return PanelLayout(slots: visible, tools: options.showTools ? options.tools : [])
+    }
+
+    /// A physical middle hold can substitute the top sector at presentation
+    /// time. Keep the saved wheel and three-finger panel independent.
+    public func middleHoldLayout(for context: PanelContext) -> PanelLayout {
+        let layout = panelLayout(for: context)
+        let middle = binding(for: .middle)
+        guard layout.hasWheel, middle.hold == "panel", supportsPanelAction(middle.holdUp) else { return layout }
+        var slots = layout.slots
+        slots[0] = middle.holdUp
+        let tools = usesAppPanels ? layout.tools : ActionCatalog.pointerTools.filter { !slots.contains($0) } + (context == .browser ? browserRow : [])
+        return PanelLayout(slots: slots, tools: tools, sharedWheel: !usesAppPanels)
     }
 
     public mutating func editPanel(_ context: PanelContext, _ change: (inout PanelOptions) -> Void) {
@@ -842,11 +996,13 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
 
     public mutating func removeCustomAction(id: String) {
         if sharedToolIDs?.contains(id) == true { sharedTools.removeAll { $0 == id } }
+        if systemSkillActionIDs?.contains(id) == true { systemSkillIDs.removeAll { $0 == id } }
         customActions.removeValue(forKey: id)
         for button in MouseButtonID.allCases {
             var b = binding(for: button)
             if b.click == id { b.click = "none" }
             if b.hold == id { b.hold = "none" }
+            if b.holdUp == id { b.holdUp = "none" }
             if b.drag == id { b.drag = "none" }
             if b.left == id { b.left = "none" }
             if b.right == id { b.right = "none" }
@@ -871,18 +1027,9 @@ public struct MacMouseConfiguration: Codable, Equatable, Sendable {
                 return matched
             }
         }
-        if let name = appName?.lowercased(), !name.isEmpty {
-            if let matched = rules.first(where: {
-                let ruleName = $0.name.lowercased()
-                return ruleName == name || name.contains(ruleName) || ruleName.contains(name)
-            }) {
-                return matched
-            }
-            if name == "finder" {
-                return rules.first(where: { $0.bundleIdentifier == "com.apple.finder" || $0.name == "访达" })
-            }
-        }
-        return nil
+        guard let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        // An identifier-bound rule must never leak into a different app with a similar name.
+        return rules.first { ($0.bundleIdentifier ?? "").isEmpty && $0.name.caseInsensitiveCompare(name) == .orderedSame }
     }
 }
 
@@ -898,8 +1045,8 @@ public enum FinderMenuAvailability {
         actionID: String,
         customActions: [String: CustomAction]
     ) -> Bool {
-        if customActions[actionID] != nil {
-            return true
+        if let action = customActions[actionID] {
+            return action.type != .shortcut && !actionID.hasPrefix("kbd-")
         }
         return FinderActionHandoffPayload.allowedHandoffActionIDs.contains(actionID)
     }
@@ -907,7 +1054,7 @@ public enum FinderMenuAvailability {
     public static func assignableFinderMenuActionIDs(
         customActions: [String: CustomAction]
     ) -> [String] {
-        let customIDs = customActions.keys.sorted()
+        let customIDs = customActions.keys.filter { !($0.hasPrefix("kbd-")) && customActions[$0]?.type != .shortcut }.sorted()
         return customIDs + supportedFinderBuiltInActionIDs
     }
 

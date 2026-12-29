@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import FinderSync
 import Foundation
 import MacMouseCore
@@ -83,7 +84,33 @@ extension AppState {
     func startRuntimeMonitoring() {
         refreshRuntime()
         hidMonitor.startMonitoring()
-        if monitorRuntime { watchForPermissionChange(fastChecks: 0) }
+        if monitorRuntime {
+            watchForPermissionChange(fastChecks: 0)
+            let workspace = NSWorkspace.shared
+            rememberExternalApp(workspace.frontmostApplication)
+            workspace.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] note in
+                    self?.rememberExternalApp(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+                }.store(in: &runtimeTasks.observers)
+            for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+                workspace.notificationCenter.publisher(for: name)
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] _ in
+                        guard let self, self.monitorRuntime else { return }
+                        self.refreshPermissionsAndDevices()
+                        self.eventTapController.reconcileTapLifecycle(forceMaskRebuild: true)
+                        self.watchForPermissionChange(fastChecks: 5)
+                    }.store(in: &runtimeTasks.observers)
+            }
+        }
+    }
+
+    private func rememberExternalApp(_ app: NSRunningApplication?) {
+        guard let app, app.activationPolicy == .regular, !app.isTerminated,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+        lastExternalApp = app
     }
 
     public func refreshPermissionsAndDevices() {
@@ -279,12 +306,14 @@ extension AppState {
 
 @MainActor
 final class RuntimeTasks {
+    fileprivate var observers = Set<AnyCancellable>()
     fileprivate var permissionWatch: Task<Void, Never>?
     fileprivate var finderRecovery: Task<Void, Never>?
     fileprivate var triedFinderRecovery = false
     fileprivate var loginItemRecheck: Task<Void, Never>?
 
     func cancel() {
+        observers.removeAll()
         permissionWatch?.cancel()
         finderRecovery?.cancel()
         loginItemRecheck?.cancel()

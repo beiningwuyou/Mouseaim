@@ -18,8 +18,9 @@ final class RecordingOffer {
 
     @discardableResult
     func show(area: CGRect, endPoint: CGPoint, status: String = "已复制",
-              open: (() -> Void)? = nil, gif: (() -> Void)? = nil,
-              record: (() -> Void)? = nil, add: (() -> Void)? = nil, pin: (() -> Void)? = nil) -> Bool {
+              open: (() -> Void)? = nil, gif: (() -> Void)? = nil, copy: (() -> Void)? = nil,
+              record: (() -> Void)? = nil, add: (() -> Void)? = nil, pin: (() -> Void)? = nil,
+              batch: ScreenshotBatchAction? = nil) -> Bool {
         dismiss()
         guard record != nil || add != nil || pin != nil || open != nil, let primary = NSScreen.screens.first else { return false }
         let rect = CGRect(x: area.minX, y: primary.frame.maxY - area.maxY, width: area.width, height: area.height)
@@ -38,7 +39,8 @@ final class RecordingOffer {
         }
         let view = OfferHostingView(rootView: OfferContent(
             status: status, record: dismissThen(record), add: dismissThen(add), pin: dismissThen(pin),
-            open: dismissThen(open), gif: dismissThen(gif),
+            open: dismissThen(open), gif: dismissThen(gif), copy: dismissThen(copy),
+            batchCount: batch?.count ?? 0, addBatch: dismissThen(batch?.add),
             close: { [weak self, weak window] in
                 guard let window, self?.panel === window else { return }
                 self?.dismiss()
@@ -48,7 +50,8 @@ final class RecordingOffer {
                 self?.scheduleDismissal()
             }
         ))
-        let size = view.fittingSize
+        let measured = view.fittingSize
+        let size = CGSize(width: ceil(measured.width), height: ceil(measured.height))
         let visible = screen.visibleFrame.insetBy(dx: 8, dy: 8)
         guard size.width <= visible.width, size.height <= visible.height else { return false }
         let frame = Self.position(area: rect, size: size, visible: visible,
@@ -134,6 +137,9 @@ struct OfferContent: View {
     var pin: (() -> Void)? = nil
     var open: (() -> Void)? = nil
     var gif: (() -> Void)? = nil
+    var copy: (() -> Void)? = nil
+    var batchCount = 0
+    var addBatch: (() -> Void)? = nil
     let close: () -> Void
     let exited: () -> Void
 
@@ -146,6 +152,7 @@ struct OfferContent: View {
                 Image(systemName: warning ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
                     .foregroundStyle(warning ? Color.orange : Color.green)
             }
+            .fixedSize()
             Divider().frame(height: 17).padding(.horizontal, 3)
             if let pin {
                 Button("贴图", systemImage: "pin", action: pin)
@@ -153,8 +160,21 @@ struct OfferContent: View {
                     .help("贴到桌面，点图片可编辑")
             }
             if let add {
-                Button("添加至中转站", systemImage: "basket", action: add)
-                    .labelStyle(.iconOnly).buttonStyle(PaletteButtonStyle()).help("添加至中转站")
+                if batchCount > 1, let addBatch {
+                    if pin != nil { Divider().frame(height: 17).padding(.horizontal, 3) }
+                    Label("加入中转站", systemImage: "basket").fixedSize()
+                    Button("仅这张", action: add)
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("仅将这张截图加入中转站")
+                    Button("全部 \(batchCount) 张", action: addBatch)
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityLabel("将全部 \(batchCount) 张截图加入中转站")
+                        .help("按截图顺序加入最近 \(batchCount) 张，保留存档")
+                } else {
+                    Button("加入中转站", systemImage: "basket", action: add)
+                        .buttonStyle(.bordered)
+                        .help(open == nil ? "将这张截图加入中转站，保留存档" : "将录屏文件加入中转站，保留原文件")
+                }
             }
             if let record {
                 Button(action: record) {
@@ -163,7 +183,12 @@ struct OfferContent: View {
                     } icon: {
                         Image(systemName: "record.circle").foregroundStyle(.red)
                     }
+                    .fixedSize()
                 }.buttonStyle(.bordered)
+            }
+            if let copy {
+                Button("复制视频", action: copy).buttonStyle(.bordered)
+                    .help("将视频文件复制到剪贴板")
             }
             if let gif {
                 Button("转为 GIF", action: gif).buttonStyle(.bordered)

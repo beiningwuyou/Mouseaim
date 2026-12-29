@@ -21,9 +21,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.18.4</string>
+    <string>1.22.0</string>
     <key>CFBundleVersion</key>
-    <string>36</string>
+    <string>56</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>按你的选择截图、录屏，或在 Mac 上识别页面和框选区域中的文字。</string>
     <key>NSDownloadsFolderUsageDescription</key>
@@ -41,7 +41,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>双击右键时读取访达选中项，或临时导出「照片」中所选项目的当前版本。文件工具也可读取访达目录和已打开的窗口。</string>
+    <string>在快捷 Skill 和 AI 面板中读取访达所选文本文件。使用中转站时读取访达选中项或临时导出所选照片。文件工具也可读取访达目录和已打开的窗口。</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>CFBundleURLTypes</key>

@@ -160,6 +160,7 @@ final class TrackpadPanelTests: XCTestCase {
         var config = MacMouseConfiguration.default
         config.preferences.holdDelayMs = 250
         config.keys[.middle] = KeyBinding(click: "copy", hold: "clipboard", drag: "spaces")
+        config.keys[.middle]?.holdUp = "paste"
         config.sharedTools = ["commands", "ai"]
         let panel = config.forTrackpadPanel
         XCTAssertEqual(panel.binding(for: .middle),

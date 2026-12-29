@@ -13,13 +13,17 @@ struct PinEditorBar: View {
     var canRedo: Bool
     var compact = false
     var isDraft = false
+    var isSaving = false
     var confirmingDiscard = false
     var action: (PinEditorAction) -> Void
     var move: (CGPoint) -> Void
 
     var body: some View {
         HStack(spacing: compact ? 2 : 3) {
-            if confirmingDiscard {
+            if isSaving {
+                ProgressView().controlSize(.small)
+                Text("正在存档…").padding(.leading, 4).frame(minHeight: 28)
+            } else if confirmingDiscard {
                 HStack(spacing: 12) {
                     Label("丢弃未存档的截图？", systemImage: "lock")
                     Button("继续编辑") { action(.keepEditing) }

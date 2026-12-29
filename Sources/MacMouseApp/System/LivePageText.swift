@@ -30,7 +30,7 @@ final class LivePageText {
                 return
             }
             self.dismiss()
-            self.onFeedback?("文字已复制，按 ⌘V 粘贴。")
+            self.onFeedback?("文字已复制，可右键粘贴。")
         }
         if onTranslate != nil {
             view.translateText = { [weak self] text, point in
@@ -232,7 +232,7 @@ private final class PageTextPanel: NSPanel, ImageAnalysisOverlayViewDelegate, NS
             button.refusesFirstResponder = true
             strip.addArrangedSubview(button)
         }
-        let hint = "关闭（Esc）"
+        let hint = "关闭"
         let close = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: hint)!,
                              target: self, action: #selector(closeNow))
         close.isBordered = false
@@ -340,32 +340,4 @@ private final class PageTextPanel: NSPanel, ImageAnalysisOverlayViewDelegate, NS
     }
     @objc private func closeNow() { closePage?() }
     override func performClose(_ sender: Any?) { closeNow() }
-
-    private func handleKey(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown else { return false }
-        if event.keyCode == 53 { closeNow(); return true }
-        guard event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command else {
-            return false
-        }
-        switch event.keyCode {
-        case 13: closeNow()
-        case 8: copySelected()
-        case 0:
-            if scroll.isHidden {
-                let text = live.text
-                if !text.isEmpty { live.selectedRanges = [text.startIndex..<text.endIndex] }
-            } else { reader.selectAll(nil) }
-            refreshSelection()
-        default: return false
-        }
-        return true
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        handleKey(event) || super.performKeyEquivalent(with: event)
-    }
-
-    override func sendEvent(_ event: NSEvent) {
-        if !handleKey(event) { super.sendEvent(event) }
-    }
 }

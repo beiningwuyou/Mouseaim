@@ -47,6 +47,83 @@ final class MiddleButtonGestureTests: XCTestCase {
         }
     }
 
+    private func armHoldUp() {
+        guard case let .scheduleHoldTimer(token, delay) = press().first else {
+            return XCTFail("A middle-button hold with an upward action needs a timer")
+        }
+        XCTAssertEqual(delay, config.preferences.holdDelayMs)
+        XCTAssertEqual(engine.handleHoldTimerFired(token: token, config: config), [])
+    }
+
+    func testHoldUpDefersOrdinaryHoldAndFiresOnlyTheChosenActionOnRelease() {
+        config.keys[.middle]?.holdUp = "paste"
+        armHoldUp()
+        XCTAssertEqual(release(elapsed: 600), [.executeAction(actionID: "clipboard", context: .browser), .consume])
+        armHoldUp()
+        XCTAssertEqual(move(4, -65), [.consume])
+        XCTAssertEqual(release(4, -65, elapsed: 600), [.executeAction(actionID: "paste", context: .browser), .consume])
+        XCTAssertEqual(engine.state, .idle)
+        XCTAssertEqual(release(4, -65, elapsed: 620), [.passThrough])
+    }
+
+    func testHoldUpCanStandAloneWithoutSwallowingShortClicksOrHorizontalGestures() {
+        config.keys[.middle]?.hold = "none"
+        config.keys[.middle]?.holdUp = "paste"
+        armHoldUp()
+        XCTAssertEqual(release(elapsed: 600), [.consume])
+        armHoldUp()
+        XCTAssertEqual(move(0, -90), [.consume])
+        XCTAssertEqual(release(0, -90, elapsed: 600), [.executeAction(actionID: "paste", context: .browser), .consume])
+
+        guard case let .scheduleHoldTimer(click, _) = press().first else { return XCTFail() }
+        XCTAssertEqual(release(), [.cancelHoldTimer(token: click), .executeAction(actionID: "copy", context: .browser), .consume])
+        for (dx, dy, action) in [(0.0, -90.0, "none"), (-55, 0, "back"), (55, 0, "forward")] {
+            guard case let .scheduleHoldTimer(token, _) = press().first else { return XCTFail() }
+            XCTAssertEqual(move(dx, dy), [.cancelHoldTimer(token: token), .consume])
+            XCTAssertEqual(engine.handleHoldTimerFired(token: token, config: config), [])
+            XCTAssertEqual(release(dx, dy, elapsed: 600), action == "none" ? [.consume] :
+                [.executeAction(actionID: action, context: .browser), .consume])
+        }
+    }
+
+    func testHoldUpUsesReleasePositionAndConfiguredThresholdWithoutMoveEvents() {
+        config.keys[.middle]?.holdUp = "pinClipboard"
+        config.preferences.dragThresholdPx = 36
+        for (dx, dy) in [(0.0, -35.0), (35, -36), (0, 60)] {
+            armHoldUp()
+            XCTAssertEqual(release(dx, dy, elapsed: 600), [.consume])
+        }
+        armHoldUp()
+        XCTAssertEqual(release(0, -36, elapsed: 600), [.executeAction(actionID: "pinClipboard", context: .browser), .consume])
+    }
+
+    func testReturningFromHoldUpOrReleasingOffAxisCancelsBothCommands() {
+        config.keys[.middle]?.holdUp = "paste"
+        for (x, y) in [(0.0, 0.0), (75, -5), (0, 60)] {
+            armHoldUp()
+            XCTAssertEqual(move(0, -85), [.consume])
+            XCTAssertEqual(move(x, y), [.consume])
+            XCTAssertEqual(release(x, y, elapsed: 700), [.consume])
+            XCTAssertEqual(engine.state, .idle)
+        }
+    }
+
+    func testHoldUpCancelsAcrossApplicationsOrOnReset() {
+        config.keys[.middle]?.holdUp = "paste"
+        let other = AppExecutionContext(bundleIdentifier: "com.apple.finder")
+        let up = Point2D(x: origin.x, y: origin.y - 80)
+        armHoldUp()
+        XCTAssertEqual(move(0, -80), [.consume])
+        XCTAssertEqual(engine.handleMouseUp(button: .middle, at: up, config: config,
+                                            appContext: other, nowMs: 1600), [.consume])
+        XCTAssertEqual(engine.state, .idle)
+        armHoldUp()
+        XCTAssertEqual(engine.reset(), [])
+        XCTAssertEqual(release(0, -80, elapsed: 600), [.passThrough])
+        config.rules = [AppRule(name: "Safari", bundleIdentifier: app.bundleIdentifier, gestureEnabled: false)]
+        XCTAssertEqual(press(), [.passThrough])
+    }
+
     func testUnassignedHoldDoesNotRunClickOnRelease() {
         config.keys[.middle]?.hold = "none"
         let delay = Double(config.preferences.holdDelayMs)

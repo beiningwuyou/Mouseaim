@@ -5,9 +5,11 @@ import MacMouseCore
 
 /// Explicit actions only (selection translation or double-click collection).
 /// All geometry uses the same top-left, global points as CGEvent.location.
-enum TranslationTarget: Sendable {
+enum TranslationTarget: Equatable, Sendable {
     case text(String)
     case image(CGRect)
+    case webImage(CGRect, WebImageLinks)
+    case webSurface(WebPageSurface)
     case unavailable
     case protected
 
@@ -34,7 +36,8 @@ enum TranslationTarget: Sendable {
 }
 
 /// The app itself is the root of the hit test. Never read another process,
-/// the entire contents of a field, an image URL, or the general pasteboard.
+/// the entire contents of a field, or the general pasteboard. Only explicit
+/// browser collection can request URLs, after confirming the document.
 private struct SelectionQuery {
     let pid: pid_t
     let webOnly: Bool
@@ -51,17 +54,25 @@ private struct SelectionQuery {
                 guard let current = try focused(in: app), CFEqual(current, focus) else { return .unavailable }
                 return text
             }
-            try prepare(app)
-            var hit: AXUIElement?
-            var status = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
-            // The first hit can activate WebKit's accessibility tree lazily.
-            if status == .notImplemented {
-                try await Task.sleep(for: .milliseconds(120))
+            for attempt in 0...1 {
                 try prepare(app)
-                status = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
+                var hit: AXUIElement?
+                let status = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
+                if status == .success, let hit {
+                    if let result = try inspect(hit, at: point) { return result }
+                    guard webOnly else { return .unavailable }
+                } else if status != .notImplemented && !(webOnly && (status == .cannotComplete || status == .noValue)) {
+                    return .unavailable
+                }
+                // WebKit and Chromium can expose a window shell on the first hit.
+                // Retry once within the same deadline, without changing browser preferences.
+                if attempt == 0 {
+                    // Reading just the focused element handle lets lazy browser trees initialize.
+                    if webOnly { _ = try? focused(in: app) }
+                    try await Task.sleep(for: .milliseconds(110))
+                }
             }
-            guard status == .success, let hit else { return .unavailable }
-            return try inspect(hit, at: point) ?? .unavailable
+            return .unavailable
         } catch Failure.blocked {
             return .protected
         } catch {
@@ -87,47 +98,144 @@ private struct SelectionQuery {
         }
     }
 
-    /// Follow only the focused and hit-tested ancestor chains. Browsers may
-    /// expose a selection on the enclosing web area instead of a text leaf.
+    private var protection: String { NSAccessibility.Attribute.containsProtectedContent.rawValue }
+
+    private func describe(_ info: Attributes) throws -> WebImageHitTest.Node {
+        guard let role = info[kAXRoleAttribute] as? String, !role.isEmpty else { throw Failure.unavailable }
+        let kind = (role + (info[kAXSubroleAttribute] as? String ?? "")).lowercased()
+        let protected = kind.contains("secure") || kind.contains("password") || kind.contains("protected")
+            || (info[protection] != nil && info[protection] as? Bool != false)
+        return .init(role: role, frame: frame(info), protected: protected)
+    }
+
+    private func children(of node: AXUIElement) throws -> [AXUIElement] {
+        try prepare(node)
+        var list: CFArray?
+        let status = AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, 12, &list)
+        guard status == .success else { return [] }
+        return (list as? [AXUIElement]) ?? []
+    }
+
+    /// Treat missing/unsupported AXURL as absent metadata, never as a reason
+    /// to discard a valid hit. Do not parse large inline data URIs.
+    private func webURL(_ node: AXUIElement?) -> URL? {
+        guard let node, (try? prepare(node)) != nil else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(node, kAXURLAttribute as CFString, &value) == .success,
+              let raw = (value as? URL)?.absoluteString ?? (value as? String),
+              !raw.isEmpty, raw.utf8.count <= 8192 else { return nil }
+        return URL(string: raw, encodingInvalidCharacters: false)
+    }
+
+    /// Only a confirmed web document can supply extra image candidates. An
+    /// address bar, secure field or floating browser control is never a fallback.
     private func inspect(_ start: AXUIElement, at point: CGPoint?) throws -> TranslationTarget? {
         var node = start
         var image: CGRect?
-        var insidePage = false
+        var document: AXUIElement?
+        var picture: AXUIElement?
+        var pictureParent: AXUIElement?
+        var ancestorLink: (node: AXUIElement, frame: CGRect)?
+        var nestedLink: AXUIElement?
+        var overlaid = false
+        var viewport: CGRect?
+        var hitBounds: CGRect?
+        var roots: [AXUIElement] = []
         var textField: AXUIElement?
-        for _ in 0..<(webOnly ? 48 : 18) {
-            let protection = NSAccessibility.Attribute.containsProtectedContent.rawValue
-            let info = try attributes([kAXRoleAttribute, kAXSubroleAttribute, protection, kAXParentAttribute,
-                                       kAXPositionAttribute, kAXSizeAttribute], of: node)
-            guard let role = info[kAXRoleAttribute] as? String, !role.isEmpty else { return nil }
-            let subrole = info[kAXSubroleAttribute] as? String ?? ""
-            let kind = (role + subrole).lowercased()
-            guard !(kind.contains("secure") || kind.contains("password") || kind.contains("protected")),
-                  info[protection] == nil || info[protection] as? Bool == false else { throw Failure.blocked }
+        var canSample = false
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, protection, kAXPositionAttribute, kAXSizeAttribute]
+        for depth in 0..<(webOnly ? 48 : 18) {
+            let info = try attributes(keys + [kAXParentAttribute], of: node)
+            let desc = try describe(info)
+            guard !desc.protected else { throw Failure.blocked }
+            let role = desc.role
             if role == kAXApplicationRole { break }
             if role == kAXWindowRole {
-                guard !webOnly || insidePage, let image, let frame = frame(info) else { return nil }
-                return visibleImage(image.intersection(frame), at: point)
+                guard let window = desc.frame, let point else { return nil }
+                if !webOnly {
+                    guard let image else { return nil }
+                    return visibleImage(image.intersection(window), at: point)
+                }
+                guard let document, textField == nil, let viewport else { return nil }
+                let visible = viewport.intersection(window)
+                guard visible.contains(point) else { return nil }
+                var card = nestedLink
+                if card == nil, let ancestorLink,
+                   WebImageHitTest.matchesCard(ancestorLink.frame, image: image, at: point, viewport: visible) {
+                    card = ancestorLink.node
+                }
+                var links = WebImageLinks(document: webURL(document), overlaid: overlaid)
+                if let image {
+                    let area = image.intersection(visible)
+                    guard area.contains(point), area.width >= 16, area.height >= 16 else { return nil }
+                    links.image = webURL(picture)
+                    if card == nil, let parent = pictureParent {
+                        card = try? WebImageHitTest.siblingLink(in: parent, at: point, image: area, viewport: visible,
+                            children: children, describe: { try describe(attributes(keys, of: $0)) })
+                    }
+                    links.link = webURL(card)
+                    return .webImage(area, links)
+                }
+                guard canSample else { return nil }
+                links.link = webURL(card)
+                return .webSurface(WebPageSurface(viewport: visible, hit: hitBounds, links: links))
             }
-            if role == kAXImageRole, point != nil, image == nil {
-                image = frame(info)
-            } else if image != nil, role == kAXScrollAreaRole || role == "AXWebArea" || role == "AXClipView" {
-                guard let viewport = frame(info) else { return nil }
-                image = image?.intersection(viewport)
+            if role == kAXImageRole, document == nil, let point, image == nil, let rect = desc.frame, rect.contains(point) {
+                image = rect
+                if webOnly {
+                    picture = node
+                    pictureParent = element(info[kAXParentAttribute])
+                }
             }
-            if webOnly {
+            if role == kAXScrollAreaRole || role == "AXWebArea" || role == "AXClipView" {
+                if image != nil || webOnly {
+                    guard let clip = desc.frame else { return nil }
+                    viewport = viewport?.intersection(clip) ?? clip
+                    image = image?.intersection(clip)
+                }
+            }
+            if webOnly, document == nil, let point {
+                if depth == 0 {
+                    canSample = WebImageHitTest.container(role) || role == "AXWebArea" || role == kAXImageRole
+                    hitBounds = desc.frame?.integral
+                }
+                if role == "AXLink", ancestorLink == nil, let frame = desc.frame, frame.contains(point) {
+                    ancestorLink = (node, frame)
+                }
+                if role == kAXButtonRole, image == nil { overlaid = true }
                 if role == kAXTextAreaRole || role == kAXTextFieldRole { textField = node }
+                if WebImageHitTest.container(role), roots.count < 5, desc.frame?.contains(point) != false {
+                    roots.append(node)
+                    if role == "AXLink" || role == kAXButtonRole { canSample = true }
+                }
                 if role == "AXWebArea" {
-                    insidePage = true
-                    // Read the selection only after confirming a web document.
-                    // A hovered image takes precedence over stale selected text.
+                    document = node
+                    if image == nil, textField == nil, let viewport, canSample {
+                        let result = try WebImageHitTest.search(at: point, roots: roots, viewport: viewport,
+                            equal: { CFEqual($0, $1) }, children: children,
+                            describe: { try describe(attributes(keys, of: $0)) },
+                            matchingHit: ancestorLink == nil && !overlaid ? hitBounds : nil,
+                            onSurfaceLink: { nestedLink = $0 },
+                            onImage: { element, parent, link, behindHit in
+                                picture = element
+                                pictureParent = parent
+                                nestedLink = link
+                                overlaid = overlaid || behindHit
+                            })
+                        switch result {
+                        case .image(let bounds): image = bounds
+                        case .protected: throw Failure.blocked
+                        case .missing: break
+                        }
+                    }
                     if image == nil {
                         if let textField, let text = try selected(in: textField) { return .text(text) }
                         if let text = try selected(in: node) { return .text(text) }
                         if let text = try selected(in: start) { return .text(text) }
-                        return nil
+                        if !canSample || textField != nil { return nil }
                     }
                 }
-            } else if let text = try selected(in: node) { return .text(text) }
+            } else if !webOnly, let text = try selected(in: node) { return .text(text) }
             guard let next = element(info[kAXParentAttribute]), !CFEqual(next, node) else { break }
             node = next
         }
@@ -177,7 +285,8 @@ private struct SelectionQuery {
             if item is NSNull { continue }
             var error = AXError.success
             if decode(item, .axError, into: &error) {
-                guard error == .attributeUnsupported || error == .noValue else { throw Failure.unavailable }
+                guard error == .attributeUnsupported || error == .noValue || error == .notImplemented
+                else { throw Failure.unavailable }
             } else {
                 result[key] = item
             }

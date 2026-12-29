@@ -35,23 +35,6 @@ public struct BrowserTool: Codable, Equatable, Sendable, Identifiable {
 }
 
 extension MacMouseConfiguration {
-    public func browserShortcut(_ id: String, in bundle: String?) -> KeyStroke? {
-        guard let bundle, BrowserFamily.match(bundle) != nil,
-              BrowserTool(id: id) != nil || id == "translatePage",
-              let value = browserShortcuts?[bundle]?[id],
-              let stroke = ShortcutParser.parse(value),
-              !stroke.modifiers.intersection([.command, .option, .control]).isEmpty else { return nil }
-        return stroke
-    }
-
-    public mutating func setBrowserShortcut(_ value: String?, id: String, in bundle: String) {
-        guard BrowserFamily.match(bundle) != nil, BrowserTool(id: id) != nil || id == "translatePage" else { return }
-        var mappings = browserShortcuts ?? [:]
-        mappings[bundle, default: [:]][id] = value
-        if mappings[bundle]?.isEmpty == true { mappings[bundle] = nil }
-        browserShortcuts = mappings.isEmpty ? nil : mappings
-    }
-
     /// Freeze the row for a single press so it cannot reorder underneath the pointer.
     public func forBrowserWindow(_ visible: [BrowserTool], bundle: String? = nil) -> Self {
         guard !usesAppPanels else { return self }
@@ -61,7 +44,7 @@ extension MacMouseConfiguration {
             let clippers = visible.filter { ["Notion", "Obsidian", "简存"].contains($0.shortName) }
             copy.browserTools = Self.browserDefaults + clippers.map(\.id)
         } else {
-            copy.browserTools = browserRow.filter { BrowserTool(id: $0) == nil || available.contains($0) || browserShortcut($0, in: bundle) != nil }
+            copy.browserTools = browserRow.filter { BrowserTool(id: $0) == nil || available.contains($0) }
         }
         return copy
     }

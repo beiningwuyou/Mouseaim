@@ -27,8 +27,12 @@ enum AIMarkdown {
         let result = NSMutableAttributedString()
         var fence: Substring?
         var firstLine = true
+        var index = 0
+        var remainingCells = 1024
         result.beginEditing()
-        for line in lines {
+        while index < lines.count {
+            let line = lines[index]
+            index += 1
             if let marker = line.prefixMatch(of: /[ ]{0,3}(`{3,}|~{3,})/) {
                 let suffix = line[marker.range.upperBound...]
                 if let open = fence {
@@ -48,6 +52,12 @@ enum AIMarkdown {
                 attributes[.font] = code
                 attributes[.backgroundColor] = NSColor.quaternaryLabelColor
                 result.append(NSAttributedString(string: String(line), attributes: attributes))
+                continue
+            }
+            if line.contains("|"), index < lines.count, lines[index].contains("-"),
+               let end = appendTable(in: lines, at: index - 1, to: result, base: body, code: code,
+                                     remainingCells: &remainingCells) {
+                index = end
                 continue
             }
 
@@ -78,6 +88,89 @@ enum AIMarkdown {
         }
         result.endEditing()
         return result.length == 0 ? plain(source) : result
+    }
+
+    /// Split only unescaped pipes outside inline code. Keep interior blank cells in place.
+    private static func tableRow(_ line: Substring) -> [String]? {
+        guard line.contains("|"), !line.hasPrefix("    "), !line.hasPrefix("\t"),
+              line.prefixMatch(of: /[ ]{0,3}(`{3,}|~{3,})/) == nil else { return nil }
+        func cell(_ value: Substring) -> String {
+            value.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: #"\|"#, with: "|")
+        }
+        var cells: [String] = []
+        var start = line.startIndex
+        var ticks = 0
+        for token in line.matches(of: /\\.|`+|\|/) {
+            if token.output.first == "`" {
+                if ticks == 0 { ticks = token.output.count }
+                else if ticks == token.output.count { ticks = 0 }
+            } else if token.output == "|", ticks == 0 {
+                cells.append(cell(line[start..<token.range.lowerBound]))
+                start = token.range.upperBound
+            }
+        }
+        guard !cells.isEmpty else { return nil }
+        if cells.first == "" { cells.removeFirst() }
+        let last = cell(line[start...])
+        if !last.isEmpty { cells.append(last) }
+        return cells
+    }
+
+    private static func appendTable(in lines: [Substring], at start: Int, to result: NSMutableAttributedString,
+                                    base: Attributes, code: NSFont, remainingCells: inout Int) -> Int? {
+        guard let divider = tableRow(lines[start + 1]), !divider.isEmpty, divider.count <= remainingCells,
+              divider.allSatisfy({ $0.wholeMatch(of: /:?-+:?/) != nil }),
+              let header = tableRow(lines[start]), header.count == divider.count else { return nil }
+        var rows = [header]
+        var end = start + 2
+        while end < lines.count, let row = tableRow(lines[end]), row.count == header.count {
+            // Bound both cell formatting and the cost of repeating labels in a wide table.
+            guard (rows.count + 1) * header.count <= remainingCells,
+                  rows.count * lines[start].utf8.count <= 128 * 1024 else { return nil }
+            rows.append(row)
+            end += 1
+        }
+        remainingCells -= rows.count * header.count
+
+        var title = base
+        title[.font] = NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .body).pointSize, weight: .semibold)
+        let formatted = rows.enumerated().map { index, row in
+            row.map { text in
+                let cell = NSMutableAttributedString()
+                appendInline(text.isEmpty ? "—" : text, to: cell, base: index == 0 ? title : base, code: code)
+                return cell
+            }
+        }
+
+        // Reserve room for the last column to wrap under its own heading on a compact panel.
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = AIPanelLayout.lineSpacing
+        style.paragraphSpacing = 3
+        var offset: CGFloat = 0
+        style.tabStops = header.indices.dropLast().map { column in
+            let width = formatted.reduce(CGFloat.zero) { max($0, $1[column].size().width) }
+            offset += ceil(width) + 18
+            return NSTextTab(textAlignment: .left, location: offset)
+        }
+        let wide = offset > AIPanelLayout.width - 48 - 104
+        let repeatLabels = wide && rows.count > 1
+        if !wide { style.headIndent = offset }
+        let separator = NSAttributedString(string: wide ? "   ·   " : "\t", attributes: base)
+        let space = NSAttributedString(string: "\u{00a0}", attributes: base)
+        let location = result.length
+        for (index, row) in formatted.dropFirst(repeatLabels ? 1 : 0).enumerated() {
+            if index > 0 { result.append(NSAttributedString(string: "\n", attributes: base)) }
+            for (column, value) in row.enumerated() {
+                if column > 0 { result.append(separator) }
+                if repeatLabels {
+                    result.append(formatted[0][column])
+                    result.append(space)
+                }
+                result.append(value)
+            }
+        }
+        result.addAttribute(.paragraphStyle, value: style, range: NSRange(location: location, length: result.length - location))
+        return end
     }
 
     private static func appendInline(_ text: String, to result: NSMutableAttributedString,

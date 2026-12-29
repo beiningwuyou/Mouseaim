@@ -207,6 +207,8 @@ public final class MouseGestureEngine: @unchecked Sendable {
             appContext: AppExecutionContext
         )
         case holdFired(button: MouseButtonID)
+        /// A non-panel hold waits for release only when a second action is assigned to up.
+        case middleHeld(origin: Point2D, moved: Bool, context: PanelContext, appContext: AppExecutionContext)
         /// A physical mouse hold waits for movement before showing a selection.
         case regionArmed(origin: Point2D, app: AppExecutionContext)
         case selectingRegion(origin: Point2D, app: AppExecutionContext, trackpad: Bool = false)
@@ -222,7 +224,9 @@ public final class MouseGestureEngine: @unchecked Sendable {
     private var movedBeforeHold = false
     private let holdDragThreshold = 5.0
     private var lastSpaceDisplacement = 0.0
-    private var activePanelLayout: PanelLayout?
+    public private(set) var activePanelLayout: PanelLayout?
+    public private(set) var lastReleaseWasHoldUp = false
+    private var assignedHoldUp: String?
     // nil means no chord was used. Even two toggles must not turn a stationary
     // chord into a native right click.
     private var captureRecordingIntent: Bool?
@@ -251,7 +255,8 @@ public final class MouseGestureEngine: @unchecked Sendable {
         config: MacMouseConfiguration,
         appContext: AppExecutionContext,
         trackNativeClick: Bool = false,
-        allowRegion: Bool = true
+        allowRegion: Bool = true,
+        trackpadInput: Bool = false
     ) -> [GestureEngineOutput] {
         // Handle the middle button before its own binding, including a fully
         // native middle click. Leave the right-button gesture and its origin intact.
@@ -271,10 +276,14 @@ public final class MouseGestureEngine: @unchecked Sendable {
         // A tap interruption can hide a prior release. Clear the old press
         // after reset(), which may add the interrupted button back.
         defer { pendingCaptureReleases.remove(button) }
-        guard let panelContext = config.gestureContext(for: appContext) else { return [.passThrough] }
+        let rule = config.resolvedRule(for: appContext)
+        guard rule.gestureEnabled else { return [.passThrough] }
+        let panelContext = rule.profile
 
         let binding = config.binding(for: button)
-        if binding.isPureNative && !trackNativeClick {
+        let captureAllowed = allowRegion && rule.rightHoldCaptureEnabled
+        if !trackNativeClick && (binding.isPureNative ||
+            (button == .right && binding.hold == "region" && binding.click == "native" && !captureAllowed)) {
             return [.passThrough]
         }
 
@@ -283,13 +292,15 @@ public final class MouseGestureEngine: @unchecked Sendable {
             outputs.append(contentsOf: reset())
         }
 
-        let shouldScheduleHold = binding.hold != "none" && binding.hold != "native"
-            && (binding.hold != "region" || allowRegion)
+        assignedHoldUp = button == .middle && !trackpadInput && binding.holdUp != "none" ? binding.holdUp : nil
+        let shouldScheduleHold = assignedHoldUp != nil || (binding.hold != "none" && binding.hold != "native"
+            && (binding.hold != "region" || captureAllowed))
         var token: UInt64? = nil
         if shouldScheduleHold {
             token = nextTimerToken
             nextTimerToken &+= 1
-            outputs.append(.scheduleHoldTimer(token: token!, delayMs: config.preferences.holdDelayMs))
+            let delay = trackpadInput ? config.preferences.trackpadHoldDelayMs : config.preferences.holdDelayMs
+            outputs.append(.scheduleHoldTimer(token: token!, delayMs: delay))
         }
 
         movedBeforeHold = false
@@ -325,10 +336,18 @@ public final class MouseGestureEngine: @unchecked Sendable {
             if let button, button != activeButton { return [.passThrough] }
             return [.consume]
 
+        case .middleHeld(let origin, let moved, let context, let app):
+            if let button, button != .middle { return [.passThrough] }
+            if let appContext, appContext != app { return reset() + [.consume] }
+            if !moved && origin.distance(to: point) >= holdDragThreshold {
+                state = .middleHeld(origin: origin, moved: true, context: context, appContext: app)
+            }
+            return [.consume]
+
         case .regionArmed(let origin, let app):
             if let button, button != .right { return [.passThrough] }
             if let appContext, appContext != app { return cancelCapture() + [.consume] }
-            guard origin.distance(to: point) >= holdDragThreshold else { return [.consume] }
+            guard origin.distance(to: point) >= Double(config.preferences.rightDragThreshold) else { return [.consume] }
             state = .selectingRegion(origin: origin, app: app)
             if captureRecordingIntent == true {
                 return [.beginCapture(origin), .setRecordingIntent(true), .updateCapture(point), .consume]
@@ -338,7 +357,9 @@ public final class MouseGestureEngine: @unchecked Sendable {
         case .selectingRegion(let origin, let app, let trackpad):
             if let button, button != .right { return [.passThrough] }
             if let appContext, appContext != app { return cancelCapture() + [.consume] }
-            if trackpad && origin.distance(to: point) < holdDragThreshold { return [.updateCapture(origin), .consume] }
+            if trackpad && origin.distance(to: point) < Double(config.preferences.rightDragThreshold) {
+                return [.updateCapture(origin), .consume]
+            }
             return [.updateCapture(point), .consume]
 
         case .pressed(let activeButton, let origin, let downMs, let timerToken, let context, let downApp):
@@ -408,7 +429,8 @@ public final class MouseGestureEngine: @unchecked Sendable {
             }
 
             // Use the same drag threshold before and after arming a screenshot.
-            let earlyDrag = activeButton == .right && binding.hold == "region" ? dist >= holdDragThreshold : dist > 12
+            let earlyDrag = activeButton == .right && binding.hold == "region"
+                ? dist >= Double(config.preferences.rightDragThreshold) : dist > 12
             if (binding.drag == "native" || binding.drag == "none"), earlyDrag {
                 var outputs: [GestureEngineOutput] = []
                 if let timerToken {
@@ -495,9 +517,10 @@ public final class MouseGestureEngine: @unchecked Sendable {
             state = .regionArmed(origin: origin, app: downApp)
             return []
         } else if binding.hold == "panel" {
-            let layout = config.panelLayout(for: context)
+            let layout = holdLayout(config, context: context)
             guard !layout.isEmpty else {
-                state = .holdFired(button: button)
+                state = assignedHoldUp == nil ? .holdFired(button: button)
+                    : .middleHeld(origin: origin, moved: false, context: context, appContext: downApp)
                 return []
             }
             activePanelLayout = layout
@@ -516,6 +539,8 @@ public final class MouseGestureEngine: @unchecked Sendable {
                 appContext: downApp
             )
             return [.openRadialPanel(center: clampedCenter, context: context)]
+        } else if assignedHoldUp != nil {
+            state = .middleHeld(origin: origin, moved: false, context: context, appContext: downApp)
         } else if binding.hold != "none" && binding.hold != "native" {
             state = .holdFired(button: button)
             return [.executeAction(actionID: binding.hold, context: context)]
@@ -531,6 +556,7 @@ public final class MouseGestureEngine: @unchecked Sendable {
         hasSnappedWindow: Bool = false,
         nowMs: Double? = nil
     ) -> [GestureEngineOutput] {
+        lastReleaseWasHoldUp = false
         if pendingCaptureReleases.remove(button) != nil {
             if let app = captureApp, let appContext, app != appContext { return cancelCapture() + [.consume] }
             return [.consume]
@@ -549,6 +575,22 @@ public final class MouseGestureEngine: @unchecked Sendable {
             state = .idle
             return [.consume]
 
+        case .middleHeld(let origin, let moved, let context, let downApp):
+            guard button == .middle else { return [.passThrough] }
+            state = .idle
+            defer { assignedHoldUp = nil }
+            let binding = config.binding(for: .middle)
+            guard appContext == nil || appContext == downApp, config.gestureContext(for: downApp) == context,
+                  binding.holdUp == assignedHoldUp else { return [.consume] }
+            if isUpwardRelease(from: origin, to: point, config: config) {
+                lastReleaseWasHoldUp = true
+                return [.executeAction(actionID: binding.holdUp, context: context), .consume]
+            }
+            // Returning after a drag cancels both actions, including the stationary hold.
+            guard !moved, origin.distance(to: point) < holdDragThreshold,
+                  !["none", "native", "panel"].contains(binding.hold) else { return [.consume] }
+            return [.executeAction(actionID: binding.hold, context: context), .consume]
+
         case .regionArmed(_, let app):
             guard button == .right else { return [.passThrough] }
             state = .idle
@@ -562,7 +604,7 @@ public final class MouseGestureEngine: @unchecked Sendable {
             captureRecordingIntent = nil
             guard appContext == nil || appContext == app else { return [.cancelCapture, .consume] }
             let hasArea = abs(start.x - point.x) >= 2 && abs(start.y - point.y) >= 2
-            if !hasSnappedWindow && (!hasArea || (trackpad && start.distance(to: point) < holdDragThreshold)) {
+            if !hasSnappedWindow && (!hasArea || (trackpad && start.distance(to: point) < Double(config.preferences.rightDragThreshold))) {
                 return trackpad ? [.continueCaptureWithPrimary, .consume] : [.cancelCapture, .consume]
             }
             return [.finishCapture(point), .consume]
@@ -637,11 +679,12 @@ public final class MouseGestureEngine: @unchecked Sendable {
 
         case .holdingPanel(let activeButton, let origin, let panelCenter, _, let context, let downApp):
             guard button == activeButton else { return [.passThrough] }
-            defer { activePanelLayout = nil }
+            defer { activePanelLayout = nil; assignedHoldUp = nil }
             state = .idle
             var outputs: [GestureEngineOutput] = [.closeRadialPanel]
             guard appContext == nil || appContext == downApp, let layout = activePanelLayout,
-                  layout == config.panelLayout(for: context) else {
+                  config.gestureContext(for: downApp) == context,
+                  layout == holdLayout(config, context: context) else {
                 return outputs + [.consume]
             }
             // Strictly compute slot from release point relative to clamped panelCenter (NEVER fall back to stale highlight!).
@@ -651,9 +694,15 @@ public final class MouseGestureEngine: @unchecked Sendable {
                 if slots.indices.contains(slotIndex) {
                     let actionID = slots[slotIndex]
                     if actionID != "none" && actionID != "native" {
+                        lastReleaseWasHoldUp = slotIndex == 0 && actionID == assignedHoldUp
                         outputs.append(.executeAction(actionID: actionID, context: context))
                     }
                 }
+            } else if !layout.hasWheel, let assignedHoldUp, config.binding(for: .middle).holdUp == assignedHoldUp,
+                      isUpwardRelease(from: origin, to: point, config: config) {
+                // With a toolbar alone there is no top sector. An actual toolbar hit still wins.
+                lastReleaseWasHoldUp = true
+                outputs.append(.executeAction(actionID: assignedHoldUp, context: context))
             }
             outputs.append(.consume)
             return outputs
@@ -684,11 +733,13 @@ public final class MouseGestureEngine: @unchecked Sendable {
         state = .idle
         movedBeforeHold = false
         activePanelLayout = nil
+        assignedHoldUp = nil
+        lastReleaseWasHoldUp = false
         switch current {
         case .selectingRegion: return [.cancelCapture]
         case .dragging(_, _, _, "spaces", _, _, _):
             return [.spaceSwipe(phase: .cancelled, displacement: lastSpaceDisplacement)]
-        case .idle, .dragging, .holdFired, .regionArmed, .passingThroughNativeDrag, .suppressedAfterMove:
+        case .idle, .dragging, .holdFired, .middleHeld, .regionArmed, .passingThroughNativeDrag, .suppressedAfterMove:
             return []
         case .pressed(_, _, _, let token, _, _):
             if let token { return [.cancelHoldTimer(token: token)] }
@@ -696,6 +747,15 @@ public final class MouseGestureEngine: @unchecked Sendable {
         case .holdingPanel:
             return [.closeRadialPanel]
         }
+    }
+
+    private func holdLayout(_ config: MacMouseConfiguration, context: PanelContext) -> PanelLayout {
+        assignedHoldUp == nil ? config.panelLayout(for: context) : config.middleHoldLayout(for: context)
+    }
+
+    private func isUpwardRelease(from origin: Point2D, to point: Point2D, config: MacMouseConfiguration) -> Bool {
+        let up = origin.y - point.y
+        return up >= Double(max(6, config.preferences.dragThresholdPx)) && up > abs(point.x - origin.x) * 1.25
     }
 
     // The sign sent to the desktop driver represents the assigned destination.
@@ -725,15 +785,36 @@ public final class MouseGestureEngine: @unchecked Sendable {
     }
 }
 
+public struct ResolvedAppRule: Equatable, Sendable {
+    public let profile: PanelContext
+    public let gestureEnabled: Bool
+    public let scrollEnabled: Bool
+    public let doubleRightClickToCollect: Bool
+    public let rightHoldCaptureEnabled: Bool
+}
+
 extension MacMouseConfiguration {
     public func gestureContext(for appContext: AppExecutionContext) -> PanelContext? {
-        guard preferences.enabled else { return nil }
-        let rule = resolveRule(bundleIdentifier: appContext.bundleIdentifier, appName: appContext.appName)
-        guard rule?.gestureEnabled != false else { return nil }
-        if usesAppPanels, let rule { return rule.profile }
-        let bundle = (appContext.bundleIdentifier ?? "").lowercased()
-        if bundle == "com.apple.finder" { return .finder }
-        if BrowserFamily.match(bundle) != nil { return .browser }
-        return .global
+        let rule = resolvedRule(for: appContext)
+        return rule.gestureEnabled ? rule.profile : nil
+    }
+
+    public func resolvedRule(for app: AppExecutionContext) -> ResolvedAppRule {
+        let rule = resolveRule(bundleIdentifier: app.bundleIdentifier, appName: app.appName)
+        return resolvedRule(for: app, override: rule)
+    }
+
+    /// Settings previews and live mouse/trackpad dispatch must agree even before saving a draft.
+    public func resolvedRule(for app: AppExecutionContext, override rule: AppRule?) -> ResolvedAppRule {
+        let automatic = PanelContext.automatic(app.bundleIdentifier)
+        let gestures = preferences.enabled && rule?.gestureEnabled != false
+        return ResolvedAppRule(
+            profile: usesAppPanels ? rule?.profile ?? automatic : automatic,
+            gestureEnabled: gestures,
+            scrollEnabled: preferences.enabled && rule?.scrollEnabled != false,
+            doubleRightClickToCollect: gestures && preferences.fileBasketEnabled && !preferences.collectionSources.isEmpty
+                && (rule?.doubleRightClickToCollect ?? preferences.doubleRightClickToCollect),
+            rightHoldCaptureEnabled: gestures && (rule?.rightHoldCaptureEnabled ?? preferences.rightHoldCaptureEnabled)
+        )
     }
 }

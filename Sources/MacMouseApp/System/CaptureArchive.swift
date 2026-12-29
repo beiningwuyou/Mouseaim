@@ -20,6 +20,9 @@ final class CaptureArchive: ObservableObject {
     @Published var behavior: AfterCapture {
         didSet { defaults.set(behavior.rawValue, forKey: "capture.behavior") }
     }
+    @Published var recordingProfile: RecordingProfile {
+        didSet { defaults.set(recordingProfile.rawValue, forKey: "capture.recordingProfile") }
+    }
     @Published var archiveText: Bool {
         willSet { if newValue && !archiveText { beforeEnablingText?() } }
         didSet { defaults.set(archiveText, forKey: "capture.text") }
@@ -31,6 +34,7 @@ final class CaptureArchive: ObservableObject {
         writer = ArchiveWriter(support: support)
         root = defaults.url(forKey: "capture.directory").flatMap { $0.isFileURL ? $0 : nil } ?? Self.defaultRoot
         behavior = defaults.string(forKey: "capture.behavior").flatMap(AfterCapture.init) ?? .offer
+        recordingProfile = defaults.string(forKey: "capture.recordingProfile").flatMap(RecordingProfile.init) ?? .smooth
         // Preserve an explicit preference and existing text archives from older builds.
         // On a new installation recording to plain text requires an opt-in.
         let usedTextArchive = FileManager.default.fileExists(atPath: support.appendingPathComponent("recent-text-files.json").path)
@@ -77,13 +81,26 @@ final class CaptureArchive: ObservableObject {
         submit { [root] storage in try storage.image(png, id: id, root: root) }
     }
 
+    /// Publishing a private draft requires a receipt from the writer. Enqueuing
+    /// the work alone doesn't mean the user has a saved copy.
+    func saveDraft(_ png: Data, id: UUID) async -> Bool {
+        await withCheckedContinuation { continuation in
+            writer.enqueue({ [root] storage in try storage.image(png, id: id, root: root) }) { [weak self] error in
+                if let error { self?.report(error) }
+                continuation.resume(returning: error == nil)
+            }
+        }
+    }
+
     func saveText(_ text: String) {
         guard archiveText, !text.isEmpty, text.utf8.count <= ClipboardContent.maxTextBytes else { return }
         submit { [root] storage in try storage.text(text, root: root) }
     }
 
     private func submit(_ operation: @escaping @Sendable (ArchiveWriter) throws -> Void) {
-        writer.enqueue(operation) { [weak self] message in self?.report(message) }
+        writer.enqueue(operation) { [weak self] message in
+            if let message { self?.report(message) }
+        }
     }
 
     private func report(_ message: String) {
@@ -128,12 +145,15 @@ private final class ArchiveWriter: @unchecked Sendable {
     init(support: URL) { ledger = support.appendingPathComponent("recent-text-files.json") }
 
     func enqueue(_ work: @escaping @Sendable (ArchiveWriter) throws -> Void,
-                 error: @escaping @MainActor @Sendable (String) -> Void) {
+                 completion: @escaping @MainActor @Sendable (String?) -> Void) {
         queue.async {
-            do { try work(self) }
+            do {
+                try work(self)
+                Task { @MainActor in completion(nil) }
+            }
             catch let problem {
                 let message = (problem as? ArchiveIssue)?.message ?? "本地存档写入失败，请在「截图与贴图」检查存档位置、空间和权限。"
-                Task { @MainActor in error(message) }
+                Task { @MainActor in completion(message) }
             }
         }
     }
@@ -163,6 +183,7 @@ private final class ArchiveWriter: @unchecked Sendable {
         let url = folder.appendingPathComponent(name)
         try data.write(to: url, options: .withoutOverwriting)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        ArchiveOwnership.mark(url)
         return try Receipt(url)
     }
 
@@ -176,6 +197,7 @@ private final class ArchiveWriter: @unchecked Sendable {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
             if old.unchanged {
                 guard rename(staged.path, old.url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+                ArchiveOwnership.mark(old.url)
                 pictures[id] = try Receipt(old.url)
                 return
             }

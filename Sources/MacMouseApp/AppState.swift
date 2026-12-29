@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import MacMouseCore
@@ -13,6 +14,9 @@ public final class AppState: ObservableObject {
     @Published public var selectedContext: PanelContext { didSet { saveLocation() } }
     @Published public var selectedSlot: Int { didSet { saveLocation() } }
     @Published var mousePaused = false
+    @Published var lastExternalApp: NSRunningApplication?
+    @Published var showingGuide = false
+    var guidePending = false
     @Published var saveFailed = false
     @Published var confirmingPause = false
     @Published var previousBindings: [MouseButtonID: KeyBinding]?
@@ -52,6 +56,7 @@ public final class AppState: ObservableObject {
     public let eventTapController: EventTapController
     public let servicesProvider: MacMouseServicesProvider
     let clipboardHistory = ClipboardHistory()
+    let phrases: PhraseLibrary
     let archive: CaptureArchive
     let screenshotPins: ScreenshotPins
     let fileBasket = FileBasketController()
@@ -83,8 +88,10 @@ public final class AppState: ObservableObject {
         self.archive = archive
         self.screenshotPins = ScreenshotPins(archive: archive, history: clipboardHistory)
         let localDefaults = startMonitors ? defaults : preferences
+        self.phrases = PhraseLibrary(directory: configStore.baseDirectory)
         self.ai = AIWorkspace(directory: configStore.baseDirectory, live: startMonitors, preferences: localDefaults)
         let loaded = configStore.load()
+        guidePending = allowEventTap && startMonitors && GuideLaunch.isNew(store: configStore, defaults: defaults)
         self.config = loaded
         self.savedConfig = loaded
         let location = SettingsLocation.load(from: localDefaults, fallback: loaded.preferences.lastSection)
@@ -98,6 +105,7 @@ public final class AppState: ObservableObject {
         self.eventTapController = EventTapController(allowTapStart: allowEventTap)
         self.servicesProvider = MacMouseServicesProvider(configStore: configStore)
 
+        clipboardHistory.privacy = ai.privacy
         wireRuntime()
         wireBasket()
         wireTransfers()
@@ -123,6 +131,7 @@ public final class AppState: ObservableObject {
         toastDismissTask?.cancel()
         runtimeTasks.cancel()
         ai.shutdown()
+        phrases.dismiss()
         clipboardHistory.shutdown()
         screenshotPins.shutdown()
         archive.flush()

@@ -6,6 +6,35 @@ import XCTest
 /// These tests use a private pasteboard and no CLI, accessibility reads or windows.
 final class AIDraftTests: XCTestCase {
     @MainActor
+    func testNewWritingStyleUpdatesSuspendedDraftWithoutReadingOrSendingIt() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let ai = AIWorkspace(directory: dir, live: false)
+        defer {
+            ai.shutdown()
+            try? FileManager.default.removeItem(at: dir)
+        }
+        ai.openSettings = { _ in }
+        let draft = AISession()
+        draft.editInput("本地手动输入")
+        draft.prepare(ai.organizer, in: ai, preserveInput: true)
+        ai.visitSettings(.skills, preserving: draft)
+        var prefs = OrganizerPreferences()
+        prefs.style = .technical
+        prefs.discipline = "分布式系统"
+        XCTAssertTrue(ai.update { $0.organizerPreferences = prefs })
+        ai.fastOrganizer = true
+        let resumed = ai.sessionForPanel(skill: nil)
+        XCTAssertTrue(resumed === draft)
+        XCTAssertEqual(resumed.input, "本地手动输入")
+        XCTAssertTrue(resumed.skill?.instruction.contains("分布式系统") == true)
+        XCTAssertEqual(resumed.serviceID, "codex")
+        XCTAssertFalse(resumed.running)
+        XCTAssertFalse(resumed.canReplace)
+        let saved = try Data(contentsOf: AISettingsStore(directory: dir).url)
+        XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains(resumed.input))
+    }
+
+    @MainActor
     func testPreparingEmptyOrganizerDoesNotConsumeDraftOrPasteboard() async {
         let ai = AIWorkspace(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
                              live: false)

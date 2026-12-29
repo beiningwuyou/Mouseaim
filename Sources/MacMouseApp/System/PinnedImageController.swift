@@ -1,6 +1,98 @@
 import AppKit
 import SwiftUI
 
+enum PinZoomCommand: Equatable, Sendable {
+    case zoomIn, zoomOut, reset
+    case magnify(CGFloat)
+}
+
+/// AppKit routes the initial click to the topmost canvas. Keep that target and
+/// the original anchor even when the pointer moves over another pin in the menu.
+@MainActor
+final class PinZoomMenu: NSMenu {
+    private var performZoom: ((PinZoomCommand) -> Void)?
+
+    convenience init(performZoom: @escaping (PinZoomCommand) -> Void) {
+        self.init(title: "缩放贴图")
+        self.performZoom = performZoom
+        let options: [(String, String, PinZoomCommand)] = [
+            ("放大", "plus.magnifyingglass", .zoomIn),
+            ("缩小", "minus.magnifyingglass", .zoomOut),
+            ("恢复原始大小", "1.magnifyingglass", .reset)
+        ]
+        for (title, symbol, command) in options {
+            let item = addItem(withTitle: title, action: #selector(choose(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = command
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        }
+    }
+
+    @objc private func choose(_ item: NSMenuItem) {
+        if let command = item.representedObject as? PinZoomCommand { performZoom?(command) }
+    }
+}
+
+/// Compute window geometry only. The editor and exported image stay at full resolution.
+struct PinImageLayout {
+    let pixels: CGSize
+    let visibleFrame: CGRect
+    let backingScale: CGFloat
+    private var longEdge: CGFloat { max(pixels.width, pixels.height) }
+    private var originalScale: CGFloat { 1 / backingScale }
+    private var bounds: CGRect { visibleFrame.insetBy(dx: 8, dy: 8) }
+
+    var initialScale: CGFloat {
+        // Small pins start large enough to grab. Reset can still show their actual pixels.
+        max(100 / longEdge, min(originalScale, visibleFrame.width * 0.65 / pixels.width,
+                                visibleFrame.height * 0.68 / pixels.height))
+    }
+
+    // A thin image may have its short edge rounded up to a single point.
+    func scale(for displayed: CGSize) -> CGFloat {
+        max(displayed.width, displayed.height) / longEdge
+    }
+
+    func frame(at point: CGPoint, scale: CGFloat, anchor: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> CGRect {
+        // Leave room for the editor above or below the image, even when zoomed in.
+        let maximum = min(bounds.width / pixels.width, max(1, bounds.height - 116) / pixels.height)
+        let minimum = min(100 / longEdge, originalScale / 4)
+        let s = min(maximum, max(minimum, scale))
+        // Odd-sized Retina images need half-point dimensions for pixel-for-pixel display.
+        func aligned(_ value: CGFloat) -> CGFloat { (value * backingScale).rounded() / backingScale }
+        let width = max(1, aligned(pixels.width * s))
+        let height = max(1, aligned(pixels.height * s))
+        let x = max(bounds.minX, min(point.x - width * anchor.x, bounds.maxX - width))
+        let y = max(bounds.minY, min(point.y - height * anchor.y, bounds.maxY - height))
+        return CGRect(x: aligned(x), y: aligned(y), width: width, height: height)
+    }
+
+    func zoom(_ command: PinZoomCommand, from current: CGRect, at point: CGPoint) -> CGRect {
+        // Use the long edge so rounding a very narrow image to one point doesn't stall zoom.
+        let length = max(current.width, current.height)
+        let next: CGFloat
+        switch command {
+        case .zoomIn: next = max(length * 1.25, length + 1) / longEdge
+        case .zoomOut: next = min(length / 1.25, length - 1) / longEdge
+        case .reset: next = originalScale
+        case .magnify(let factor):
+            guard factor.isFinite, factor > 0 else { return current }
+            next = length * factor / longEdge
+        }
+        // Keep the same part of the image under the pointer during repeated zooms.
+        let anchor = CGPoint(x: (point.x - current.minX) / current.width, y: (point.y - current.minY) / current.height)
+        var result = frame(at: point, scale: next, anchor: anchor)
+        // Rounding must not expose a different pin beneath the last pixel.
+        if bounds.contains(point) {
+            if point.x >= result.maxX { result.origin.x += originalScale }
+            if point.y >= result.maxY { result.origin.y += originalScale }
+            if point.x < result.minX { result.origin.x -= originalScale }
+            if point.y < result.minY { result.origin.y -= originalScale }
+        }
+        return result
+    }
+}
+
 @MainActor
 final class PinnedImageController {
     private var document: PinEditorDocument
@@ -21,6 +113,7 @@ final class PinnedImageController {
     var onDone: (() -> Void)?
     private(set) var isEditing = false
     private(set) var isDraft: Bool
+    private(set) var isSaving = false
     private var confirmingDiscard = false
     private var localMonitor: Any?
     private var globalMonitor: Any?
@@ -40,12 +133,15 @@ final class PinnedImageController {
 
     var image: CGImage { document.image }
 
-    func imageWindow(at point: CGPoint) -> Int? {
-        guard let panel, panel.isVisible, panel.frame.contains(point) else { return nil }
-        return panel.windowNumber
+    var imageWindow: (number: Int, frame: CGRect)? {
+        guard let panel, panel.isVisible, panel.windowNumber > 0 else { return nil }
+        return (panel.windowNumber, panel.frame)
     }
 
     var hasPendingText: Bool { textInput != nil }
+    fileprivate var canZoom: Bool {
+        visible && !isSaving && !confirmingDiscard && !hasPendingText && !canvas.isTrackingGesture
+    }
 
     var windowIDs: Set<CGWindowID> {
         Set([panel, toolbar, textInput].compactMap { window in
@@ -72,18 +168,19 @@ final class PinnedImageController {
             pin.contentView = canvas
             panel = pin
         }
-        let visibleArea = screen.visibleFrame
-        let scale = min(1 / screen.backingScaleFactor, visibleArea.width * 0.65 / CGFloat(image.width),
-                        visibleArea.height * 0.68 / CGFloat(image.height))
-        place(center: point, scale: scale, screen: screen)
-        if visible {
-            reveal()
-            if editing { edit() }
-        }
+        place(center: point, scale: layout(on: screen).initialScale, screen: screen)
+        if visible { reveal() }
+        // The capture callback may create a draft just before the selection overlay
+        // goes away. Prepare the toolbar now, but keep both panels off screen.
+        if editing { beginEditing() }
     }
 
     func edit() {
         reveal()
+        beginEditing()
+    }
+
+    private func beginEditing() {
         guard !isEditing else { return }
         isEditing = true
         onBeginEditing?()
@@ -170,6 +267,7 @@ final class PinnedImageController {
     }
 
     private func commit(_ operation: PinEdit?) -> Bool {
+        guard !isSaving else { return false }
         let previous = image
         guard document.apply(operation) else { return false }
         if operation?.tool == .crop { self.tool = nil }
@@ -184,7 +282,7 @@ final class PinnedImageController {
     }
 
     fileprivate func startText(at point: CGPoint, screenPoint: CGPoint) {
-        guard let screen = screen(at: screenPoint), commitText() else { return }
+        guard !isSaving, let screen = screen(at: screenPoint), commitText() else { return }
         let input = PinTextInput(anchor: point)
         input.preview = { [weak self] text in
             guard let self else { return }
@@ -216,13 +314,24 @@ final class PinnedImageController {
         return true
     }
 
-    func markCommitted() {
-        isDraft = false
+    func beginDraftSave() -> Bool {
+        guard isDraft, !isSaving, commitText() else { return false }
+        isSaving = true
+        confirmingDiscard = false
+        canvas.cancelGesture()
+        updateControls()
+        return true
+    }
+
+    func endDraftSave(saved: Bool) {
+        isSaving = false
+        if saved { isDraft = false }
         confirmingDiscard = false
         updateControls()
     }
 
     func perform(_ action: PinEditorAction) {
+        guard !isSaving else { return }
         // Confirm on the existing nonactivating toolbar. Keep any pending text
         // until the user chooses to discard the image.
         switch action {
@@ -284,7 +393,7 @@ final class PinnedImageController {
     }
 
     private func updateControls() {
-        canvas.configure(editing: isEditing, tool: tool)
+        canvas.configure(editing: isEditing && !isSaving, tool: isSaving ? nil : tool)
         guard isEditing else {
             toolbar?.orderOut(nil)
             toolbar = nil
@@ -293,7 +402,7 @@ final class PinnedImageController {
         guard let panel else { return }
         let host: PinBarHost
         var bar = PinEditorBar(tool: tool, canUndo: document.canUndo, canRedo: document.canRedo,
-                               isDraft: isDraft, confirmingDiscard: confirmingDiscard,
+                               isDraft: isDraft, isSaving: isSaving, confirmingDiscard: confirmingDiscard,
                                action: { [weak self] in self?.perform($0) },
                                move: { [weak self] in self?.move(by: $0) })
         if let view = toolbar?.contentView as? PinBarHost {
@@ -325,33 +434,33 @@ final class PinnedImageController {
         toolbar.setFrameOrigin(CGPoint(x: x.rounded(), y: max(bounds.minY, y.rounded())))
     }
 
+    private func layout(on screen: NSScreen) -> PinImageLayout {
+        PinImageLayout(pixels: CGSize(width: image.width, height: image.height),
+                       visibleFrame: screen.visibleFrame, backingScale: screen.backingScaleFactor)
+    }
+
     private func place(center: CGPoint, scale: CGFloat, screen: NSScreen) {
         guard let panel else { return }
-        let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
-        let pixels = CGSize(width: image.width, height: image.height)
-        // Leave room for the editor above or below the image, even when zoomed in.
-        let maximum = min(bounds.width / pixels.width, max(1, bounds.height - 116) / pixels.height)
-        let minimum = min(maximum, 100 / max(pixels.width, pixels.height))
-        let s = min(maximum, max(minimum, scale))
-        let width = max(1, (pixels.width * s).rounded())
-        let height = max(1, (pixels.height * s).rounded())
-        let x = max(bounds.minX, min(center.x - width / 2, bounds.maxX - width))
-        let y = max(bounds.minY, min(center.y - height / 2, bounds.maxY - height))
-        panel.setFrame(CGRect(x: x.rounded(), y: y.rounded(), width: width, height: height), display: true)
+        panel.setFrame(layout(on: screen).frame(at: center, scale: scale), display: true)
         positionBar()
+    }
+
+    @discardableResult
+    func zoom(_ command: PinZoomCommand, at point: CGPoint) -> Bool {
+        guard canZoom, let panel, panel.isVisible, panel.frame.contains(point), let screen = panel.screen else { return false }
+        let next = layout(on: screen).zoom(command, from: panel.frame, at: point)
+        if next != panel.frame {
+            panel.setFrame(next, display: true)
+            positionBar()
+        }
+        return true
     }
 
     fileprivate func move(by delta: CGPoint) {
         guard let panel else { return }
         let center = CGPoint(x: panel.frame.midX + delta.x, y: panel.frame.midY + delta.y)
         guard let screen = screen(at: NSEvent.mouseLocation) ?? screen(at: center) else { return }
-        place(center: center, scale: panel.frame.width / CGFloat(image.width), screen: screen)
-    }
-
-    fileprivate func zoom(by factor: CGFloat) {
-        guard let panel, let screen = panel.screen, factor.isFinite, factor > 0 else { return }
-        let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
-        place(center: center, scale: panel.frame.width / CGFloat(image.width) * factor, screen: screen)
+        place(center: center, scale: layout(on: screen).scale(for: panel.frame.size), screen: screen)
     }
 }
 
@@ -409,7 +518,6 @@ private final class PinTextInput: PinPanel, NSTextFieldDelegate {
         close.toolTip = "取消"
         let add = NSButton(title: "添加", target: self, action: #selector(add))
         add.bezelStyle = .rounded
-        add.keyEquivalent = "\r"
         let row = NSStackView(views: [close, field, add])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.spacing = 8
@@ -439,12 +547,6 @@ private final class PinTextInput: PinPanel, NSTextFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) { preview?(value) }
 
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
-        guard command == #selector(NSResponder.cancelOperation(_:)) else { return false }
-        cancelEntry()
-        return true
-    }
-
     @objc private func add() { confirm?() }
     @objc private func cancelEntry() { cancel?() }
 }
@@ -460,6 +562,7 @@ private final class PinCanvas: NSView {
     private var tool: PinEditorTool?
     private var editing = false
     private var start: CGPoint?
+    var isTrackingGesture: Bool { start != nil }
     private var lastScreenPoint: CGPoint?
     private var dragged = false
     private var preview: PinEdit?
@@ -634,13 +737,24 @@ private final class PinCanvas: NSView {
         }
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let owner, owner.canZoom, let window else { return nil }
+        let point = window.convertPoint(toScreen: event.locationInWindow)
+        return PinZoomMenu { [weak owner] command in
+            owner?.zoom(command, at: point)
+        }
+    }
+
     override func scrollWheel(with event: NSEvent) {
-        guard start == nil else { return }
+        guard let window else { return }
         let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.009 : 0.095)
-        owner?.zoom(by: exp(max(-0.4, min(0.4, delta))))
+        let point = window.convertPoint(toScreen: event.locationInWindow)
+        owner?.zoom(.magnify(exp(max(-0.4, min(0.4, delta)))), at: point)
     }
 
     override func magnify(with event: NSEvent) {
-        if start == nil { owner?.zoom(by: 1 + event.magnification) }
+        guard let window else { return }
+        let point = window.convertPoint(toScreen: event.locationInWindow)
+        owner?.zoom(.magnify(1 + event.magnification), at: point)
     }
 }

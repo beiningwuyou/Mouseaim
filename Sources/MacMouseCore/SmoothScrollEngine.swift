@@ -42,7 +42,7 @@ public final class SmoothScrollEngine: @unchecked Sendable {
         guard !input.isContinuous else { return .passThrough }
 
         if let rule = config.resolveRule(bundleIdentifier: appContext.bundleIdentifier, appName: appContext.appName),
-           !rule.scrollEnabled {
+           rule.scrollEnabled == false {
             return .passThrough
         }
 

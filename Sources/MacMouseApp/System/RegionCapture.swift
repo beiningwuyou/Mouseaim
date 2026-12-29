@@ -28,6 +28,7 @@ final class RegionCapture {
     private var anchor: CGPoint?
     private var panels: [SelectionPanel] = []
     private var pending: Task<Void, Never>?
+    private(set) var capturingGesture = false
     private var generation = 0
 
     private let offer = RecordingOffer()
@@ -39,12 +40,19 @@ final class RegionCapture {
     var onAddToBasket: ((Data, UUID?) -> Void)? {
         didSet { if onAddToBasket == nil && oldValue != nil { offer.dismiss() } }
     }
+    var onAddRecordingToBasket: ((URL) -> Void)?
+
+    func recordingBasketAction(for url: URL) -> (() -> Void)? {
+        guard onAddRecordingToBasket != nil else { return nil }
+        return { [weak self] in self?.onAddRecordingToBasket?(url) }
+    }
 
     func offerRecording(_ area: CGRect, copied: Bool, open: @escaping () -> Void, gif: @escaping () -> Void,
+                        copy: @escaping () -> Void,
                         add: (() -> Void)?) -> Bool {
         let point = CGEvent(source: nil)?.location ?? area.origin
         return offer.show(area: area, endPoint: point, status: copied ? "录屏已保存并复制" : "录屏已保存，未复制",
-                          open: open, gif: gif, add: add)
+                          open: open, gif: gif, copy: copied ? nil : copy, add: add)
     }
     private let page = LivePageText()
     let translation = SelectionTranslation()
@@ -57,11 +65,16 @@ final class RegionCapture {
     private var snapTimer: Task<Void, Never>?
     private var lastPoint: CGPoint?
     private var reviewWindow: CaptureWindow?
-    private var fromRightDrag = false
-    private var fromTrackpad = false
+    private var input: SelectionInput = .primary
 
     var isReadingPage: Bool { page.isPresented }
     var hasSnappedWindow: Bool { snap?.isSnapped == true }
+    /// Mouse-up may contain a final movement that wasn't delivered as a drag.
+    /// Only an already visible snap can survive release.
+    func retainsSnap(at point: CGPoint) -> Bool {
+        guard var snap, snap.isSnapped else { return false }
+        return snap.update(to: point)
+    }
     func containsRecordingOffer(_ point: CGPoint) -> Bool {
         offer.contains(point) || containsPin?(Self.appKitPoint(point)) == true
     }
@@ -74,34 +87,52 @@ final class RegionCapture {
         page.onFeedback = { [weak self] message in self?.onFeedback?(message) }
     }
 
-    enum Mode { case choose, copy, record, translate, fallbackTranslation, ocr }
+    // Keep the release behavior for the whole selection, including a handoff
+    // to a primary drag or a redraw. Only the physical shortcut hints change.
+    enum Mode: Equatable {
+        case gesture(immediate: Bool), copy, record, translate, fallbackTranslation, ocr
+
+        var isGesture: Bool {
+            if case .gesture = self { return true }
+            return false
+        }
+
+        var capturesOnRelease: Bool { self == .copy || self == .gesture(immediate: true) }
+        func recordingOffer(at end: CGPoint?) -> CGPoint? { isGesture ? end : nil }
+    }
+    var requiresScreenshotReview: () -> Bool = { false }
     var onRecord: ((CGRect) -> Void)?
-    private var mode: Mode = .choose
+    private var mode: Mode = .copy
     private var actions: CaptureActionPanel?
     private var reviewedArea: CGRect?
     var isPresented: Bool { !panels.isEmpty }
 
-    func begin(at point: CGPoint, trackpad: Bool = false) {
-        guard prepare(.choose, rightOrigin: point) else { return }
-        fromTrackpad = trackpad
+    func gestureMode(immediate: Bool) -> Mode {
+        // Drafts don't show a post-capture offer. Keep recording available
+        // without copying or archiving unedited pixels.
+        .gesture(immediate: immediate && !requiresScreenshotReview())
+    }
+
+    func begin(at point: CGPoint, trackpad: Bool, immediate: Bool) {
+        guard prepare(gestureMode(immediate: immediate), origin: point) else { return }
+        input = trackpad ? .trackpad : .mouse
         anchor = point
         update(to: point)
     }
 
     /// A stationary secondary release hands the existing overlay to AppKit.
-    /// Nothing is captured until the user draws and confirms a new selection.
+    /// Nothing is captured until the user draws a new selection.
     func continueWithPrimaryButton() {
-        guard fromTrackpad, fromRightDrag, let anchor, isPresented else { return }
+        guard input == .trackpad, let anchor, isPresented else { return }
         resetSnap()
         self.anchor = nil
-        fromRightDrag = false
-        fromTrackpad = false
+        input = .primary
         update(to: anchor)
         acceptClicks()
     }
 
     func setRecordingIntent(_ enabled: Bool) {
-        guard fromRightDrag, anchor != nil else { return }
+        guard input == .mouse, anchor != nil else { return }
         recordingIntent = enabled
         if let point = lastPoint { update(to: point) }
     }
@@ -166,7 +197,7 @@ final class RegionCapture {
                 self.translation.show(text, at: Self.appKitPoint(origin.point))
             case .protected:
                 self.onFeedback?("已跳过受保护的内容。")
-            case .unavailable:
+            case .unavailable, .webSurface, .webImage:
                 self.offerManualTranslation()
             case .image(let frame):
                 guard CGPreflightScreenCaptureAccess() else {
@@ -231,7 +262,7 @@ final class RegionCapture {
         }
     }
 
-    private func prepare(_ mode: Mode, rightOrigin: CGPoint? = nil) -> Bool {
+    private func prepare(_ mode: Mode, origin: CGPoint? = nil) -> Bool {
         cancel()
         guard CGPreflightScreenCaptureAccess() else {
             onFeedback?("请在「隐私与安全 → 录屏与系统录音」允许 Mouseaim 截屏。")
@@ -240,12 +271,8 @@ final class RegionCapture {
         let screens = NSScreen.screens
         guard let primary = screens.first else { return false }
         self.mode = mode
-        if mode == .choose || mode == .copy || mode == .record { hiddenPins = onBeginSelection?() ?? [] }
-        if let origin = rightOrigin {
-            fromRightDrag = true
-            candidate = CaptureWindow.at(origin)
-            if let candidate { snap = WindowSnap(origin: origin, window: candidate.frame) }
-        }
+        if mode.isGesture || mode == .copy || mode == .record { hiddenPins = onBeginSelection?() ?? [] }
+        if let origin { beginSnap(at: origin) }
         panels = screens.map { screen in
             let panel = SelectionPanel(display: screen.frame, primaryHeight: primary.frame.height)
             panel.owner = self
@@ -268,10 +295,17 @@ final class RegionCapture {
         actions?.orderOut(nil)
         actions = nil
         reviewedArea = nil
-        resetSnap()
-        fromRightDrag = false
+        input = .primary
+        beginSnap(at: point)
         anchor = point
         update(to: point)
+    }
+
+    private func beginSnap(at origin: CGPoint) {
+        resetSnap()
+        guard mode.isGesture, let window = CaptureWindow.at(origin) else { return }
+        candidate = window
+        snap = WindowSnap(origin: origin, window: window.frame)
     }
 
     private func resetSnap() {
@@ -308,7 +342,7 @@ final class RegionCapture {
         else if mode == .fallbackTranslation { style = .fallbackTranslation }
         else if mode == .ocr { style = .ocr }
         else if recordingIntent { style = .recording }
-        else if fromRightDrag { style = fromTrackpad ? .trackpadDrag : .rightDrag }
+        else if case .gesture(let immediate) = mode { style = .gesture(input, immediate: immediate) }
         else { style = .normal }
         for panel in panels {
             panel.overlay.update(rect: rect, pointer: point, style: style, window: hasSnappedWindow,
@@ -316,23 +350,17 @@ final class RegionCapture {
         }
     }
 
-    func finish(at point: CGPoint, immediately: Bool = false) {
+    func finish(at point: CGPoint) {
         guard let anchor else { return }
-        // Only use a window if its preview appeared before release. A large
-        // final movement can unlock it even without a final mouseDragged.
-        if hasSnappedWindow { snap?.update(to: point) }
-        let window = hasSnappedWindow ? candidate : nil
+        let window = retainsSnap(at: point) ? candidate : nil
         let rect = window?.frame ?? Self.selection(from: anchor, to: point)
-        let directRecord = fromRightDrag && recordingIntent
-        // The trackpad has no middle button to choose recording before release.
-        let quickCopy = fromRightDrag && !fromTrackpad && immediately
         guard rect.width >= 2, rect.height >= 2 else { cancel(); return }
         self.anchor = nil
         resetSnap()
         lastPoint = point
         reviewWindow = window
         reviewedArea = rect
-        if directRecord {
+        if recordingIntent {
             dismiss()
             startRecording(rect)
             return
@@ -343,8 +371,8 @@ final class RegionCapture {
             readText(in: rect, excluding: ids, near: point, ocr: mode == .ocr)
             return
         }
-        if quickCopy || mode == .copy {
-            confirm(record: false, offerAt: quickCopy ? point : nil)
+        if mode.capturesOnRelease {
+            confirm(record: false)
             return
         }
         for panel in panels { panel.overlay.update(rect: rect, pointer: nil, window: window != nil) }
@@ -376,7 +404,7 @@ final class RegionCapture {
 
     fileprivate func confirmDefault() { confirm(record: mode == .record) }
 
-    func confirm(record: Bool, offerAt point: CGPoint? = nil) {
+    func confirm(record: Bool) {
         guard let rect = reviewedArea else { return }
         if record {
             guard recordable(rect) else { actions?.showWarning(); return }
@@ -386,21 +414,27 @@ final class RegionCapture {
         }
         let windows = overlayIDs.union(hiddenPins)
         let window = reviewWindow
+        let point = mode.recordingOffer(at: lastPoint)
         // Keep pins off the desktop until the compositor has delivered the frame.
         // A just-restored window can be missing from the shareable content list.
         dismiss(restoringPins: false)
+        capturingGesture = mode.isGesture
         let version = generation
         let stamp = pasteboard.changeCount
         pending = Task { [weak self] in
             guard !Task.isCancelled, let self else { return }
             await self.copyRegion(rect, excluding: windows, ifUnchanged: stamp,
                                   window: window, offerRecordingAt: point)
-            if self.generation == version { self.onEndSelection?() }
+            if self.generation == version {
+                self.capturingGesture = false
+                self.onEndSelection?()
+            }
         }
     }
 
     func cancel() {
         generation &+= 1
+        capturingGesture = false
         pending?.cancel()
         pending = nil
         offer.dismiss()
@@ -414,8 +448,7 @@ final class RegionCapture {
         if restoringPins { onEndSelection?() }
         anchor = nil
         lastPoint = nil
-        fromRightDrag = false
-        fromTrackpad = false
+        input = .primary
         recordingIntent = false
         resetSnap()
         reviewedArea = nil
@@ -451,7 +484,8 @@ final class RegionCapture {
                 let center = Self.appKitPoint(CGPoint(x: rect.midX, y: rect.midY))
                 let delivery = onScreenshot(png, center, original)
                 if showSuccess, let image = delivery.image {
-                    presentOffer(rect, point: point, image: image, copied: delivery.copied, pin: delivery.pin)
+                    presentOffer(rect, point: point, image: image, copied: delivery.copied,
+                                 pin: delivery.pin, batch: delivery.batch)
                 }
                 return delivery.copied || !delivery.needsOffer
             }
@@ -485,16 +519,27 @@ final class RegionCapture {
         }
     }
 
+    func recordingAction(for rect: CGRect, at point: CGPoint?) -> (() -> Void)? {
+        guard #available(macOS 15, *), point != nil, recordable(rect), !isRecording else { return nil }
+        return { [weak self] in self?.startRecording(rect) }
+    }
+
+    func offerReviewedScreenshot(_ image: ScreenshotPins.OfferedImage, copied: Bool,
+                                 batch: ScreenshotBatchAction?) -> Bool {
+        guard !isPresented, !isRecording, !offer.isPresented, let add = basketAction(for: image),
+              let end = CGEvent(source: nil)?.location else { return false }
+        return offer.show(area: CGRect(origin: end, size: .zero).insetBy(dx: -24, dy: -24),
+                          endPoint: end, status: copied ? "已复制并存档" : "已存档，未复制",
+                          add: add, batch: batch)
+    }
+
     private func presentOffer(_ rect: CGRect, point: CGPoint?, image: ScreenshotPins.OfferedImage,
-                              copied: Bool, pin: (() -> Void)?) {
-        var record: (() -> Void)?
-        if #available(macOS 15, *), point != nil, recordable(rect), !isRecording {
-            record = { [weak self] in self?.startRecording(rect) }
-        }
+                              copied: Bool, pin: (() -> Void)?, batch: ScreenshotBatchAction? = nil) {
+        let record = recordingAction(for: rect, at: point)
         let add = basketAction(for: image)
         let end = point ?? CGEvent(source: nil)?.location ?? rect.origin
         let shown = offer.show(area: rect, endPoint: end, status: copied ? "已复制" : "未复制",
-                               record: record, add: add, pin: pin)
+                               record: record, add: add, pin: pin, batch: batch)
         if !shown && copied { onFeedback?("截图已复制，可右键粘贴。") }
     }
 
@@ -513,6 +558,23 @@ final class RegionCapture {
         let image = try await captureImage(in: area, excluding: [], displayID: nil, onlyWindow: window)
         try Task.checkCancellation()
         return try encodePNG(image)
+    }
+
+    /// Keep the temporary page sample in memory. Only a bounded thumbnail
+    /// containing the original press may leave the capture path.
+    nonisolated static func browserThumbnail(in area: CGRect, window: CaptureWindow, at point: CGPoint) async throws -> Data? {
+        let image = try await captureImage(in: area, excluding: [], displayID: nil, onlyWindow: window)
+        try Task.checkCancellation()
+        return try thumbnailPNG(in: image, area: area, at: point)
+    }
+
+    nonisolated static func thumbnailPNG(in image: CGImage, area: CGRect, at point: CGPoint) throws -> Data? {
+        guard area.contains(point), !area.isEmpty else { return nil }
+        let pixel = CGPoint(x: (point.x - area.minX) * CGFloat(image.width) / area.width,
+                            y: (point.y - area.minY) * CGFloat(image.height) / area.height)
+        guard let bounds = BrowserThumbnail.bounds(in: image, at: pixel), bounds.contains(pixel),
+              let cropped = image.cropping(to: bounds) else { return nil }
+        return try encodePNG(cropped)
     }
 
     /// For a snapped window, capture only that window, including any portion
@@ -635,20 +697,6 @@ private final class SelectionPanel: NSPanel {
     let overlay: SelectionView
     weak var owner: RegionCapture?
     override var canBecomeKey: Bool { !ignoresMouseEvents }
-    override func keyDown(with event: NSEvent) {
-        switch event.keyCode {
-        case 53: owner?.cancel()
-        case 36, 76: owner?.confirmDefault()
-        default: break
-        }
-    }
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "c" {
-            owner?.confirm(record: false)
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
     override var canBecomeMain: Bool { false }
 
     init(display: CGRect, primaryHeight: CGFloat) {
@@ -672,7 +720,18 @@ private final class SelectionPanel: NSPanel {
     }
 }
 
-private enum SelectionStyle { case normal, rightDrag, trackpadDrag, translation, fallbackTranslation, ocr, recording }
+private enum SelectionInput { case mouse, trackpad, primary }
+
+private enum SelectionStyle: Equatable {
+    case normal, gesture(SelectionInput, immediate: Bool), translation, fallbackTranslation, ocr, recording
+
+    var highlighted: Bool {
+        switch self {
+        case .normal, .gesture: false
+        default: true
+        }
+    }
+}
 
 private final class SelectionView: NSView {
     private var style: SelectionStyle = .normal
@@ -743,7 +802,7 @@ private final class SelectionView: NSView {
             NSColor.black.withAlphaComponent(0.55).setStroke()
             edge.lineWidth = wholeWindow ? 4 : 2
             edge.stroke()
-            let highlighted = wholeWindow || (style != .normal && style != .rightDrag && style != .trackpadDrag)
+            let highlighted = wholeWindow || style.highlighted
             (highlighted ? accent : .white).setStroke()
             edge.lineWidth = highlighted ? 2 : 1
             edge.stroke()
@@ -763,6 +822,7 @@ private final class SelectionView: NSView {
         guide.lineWidth = 1.5
         guide.stroke()
         let sizeText = "\(Int(selection.width)) × \(Int(selection.height))"
+        let hint = wholeWindow ? "已选窗口，继续拖动解除" : (waitingForWindow ? "停留选窗口" : sizeText)
         let message: String
         switch style {
         case .ocr:
@@ -770,18 +830,16 @@ private final class SelectionView: NSView {
         case .translation, .fallbackTranslation:
             let prompt = style == .fallbackTranslation ? "未识别到所选内容，请拖动框选翻译" : "拖动框选要翻译的文字"
             message = selection.isEmpty ? prompt : "框选翻译   ·   \(sizeText)"
-        case .trackpadDrag:
-            if selection.width < 2 || selection.height < 2 {
-                message = "拖动框选，或松开后用单指框选"
+        case .gesture(let input, let immediate):
+            if selection.isEmpty {
+                message = input == .trackpad ? "拖动框选，或松开后用单指框选" : "拖动框选区域"
             } else {
-                let hint = wholeWindow ? "已选窗口，继续拖动解除" : (waitingForWindow ? "停留选窗口" : sizeText)
-                message = "\(hint)   ·   松开完成框选"
+                let release = immediate ? "松开截图" : "松开后确认"
+                let alternate = input == .mouse ? "   ·   中键切换录屏" : ""
+                message = "\(release)   ·   \(hint)\(alternate)"
             }
-        case .rightDrag, .recording:
-            let mode = style == .recording ? "松开录制" : "松开截图"
-            let alternate = style == .recording ? "中键切回截图" : "中键切换录屏"
-            let hint = wholeWindow ? "已选窗口，继续拖动解除" : (waitingForWindow ? "停留选窗口" : sizeText)
-            message = "\(mode)   ·   \(hint)   ·   \(alternate)"
+        case .recording:
+            message = "松开录制   ·   \(hint)   ·   中键切回截图"
         case .normal:
             message = selection.isEmpty ? "拖动框选区域" : "\(sizeText) 点"
         }
@@ -857,7 +915,7 @@ private struct SelectionActions: View {
                 Button(action: cancel) { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
                     .frame(width: 24)
-                    .help("取消 (Esc)")
+                    .help("取消")
                 Divider().frame(height: 18)
                 if recording {
                     copyButton.buttonStyle(.bordered)
@@ -872,7 +930,7 @@ private struct SelectionActions: View {
                 Text("请在同一块屏幕内重新框选至少 16 × 16 点的区域。")
                     .foregroundStyle(.red)
             } else {
-                Text("\(Int(area.width)) × \(Int(area.height)) 点   ·   拖动可重新框选   ·   ↩ 确认")
+                Text("\(Int(area.width)) × \(Int(area.height)) 点   ·   拖动可重新框选   ·   右击取消")
                     .monospacedDigit().foregroundStyle(.secondary)
             }
         }
@@ -883,7 +941,7 @@ private struct SelectionActions: View {
     }
 
     private var copyButton: some View {
-        Button("截取选区", systemImage: "camera.viewfinder") { confirm(false) }.help("截取选区 (⌘C)")
+        Button("截取选区", systemImage: "camera.viewfinder") { confirm(false) }.help("截取选区")
     }
     private var videoButton: some View {
         Button("录制选区", systemImage: "record.circle") { confirm(true) }

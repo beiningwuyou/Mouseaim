@@ -53,9 +53,9 @@ struct NewFileSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
                 Button(directory != nil ? "创建" : "模拟创建", action: performCreate)
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                     .disabled(fileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -125,7 +125,7 @@ struct CreateFolderSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
                 Button("创建") {
                     do {
                         let created = try FinderFileOperations.createNewFolder(in: directory, folderName: folderName)
@@ -136,7 +136,7 @@ struct CreateFolderSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
                 .disabled(folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }

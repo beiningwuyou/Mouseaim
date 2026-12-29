@@ -54,9 +54,7 @@ private struct BasketShareAnchor: NSViewRepresentable {
     func updateNSView(_ view: NSView, context: Context) { basket.shareAnchor = view }
 }
 
-/// Both presentations use the same split copy menu. Its primary action always
-/// copies files. The paste button names the current output and never silently
-/// changes a stale text selection back to file attachments.
+/// Both presentations name the default output before the user copies.
 private struct BasketOutputActions: View {
     @ObservedObject var basket: FileBasketController
     var compact = false
@@ -65,6 +63,8 @@ private struct BasketOutputActions: View {
     private var scope: String { basket.selection.isEmpty ? basket.scopeLabel : "选中的 \(basket.selection.count) 项" }
 
     var body: some View {
+        let isText = basket.copiesExcerpts
+        let copyTitle = isText ? "复制文本" : "复制文件"
         HStack(spacing: compact ? 8 : 14) {
             Button(action: basket.share) {
                 Group {
@@ -81,21 +81,26 @@ private struct BasketOutputActions: View {
             .disabled(basket.isBusy || basket.readingText)
 
             Menu {
-                Button("复制文件", systemImage: "doc.on.doc", action: basket.copyAll)
+                if isText {
+                    Button("复制文本", systemImage: "text.alignleft", action: basket.copyAll)
+                }
+                Button(isText ? "复制为 TXT 文件" : "复制文件", systemImage: "doc.on.doc", action: basket.copyFiles)
                 Button("复制路径", systemImage: "link") { basket.copyPaths() }
                 Button("复制文件名", systemImage: "character.cursor.ibeam") { basket.copyNames() }
-                Button("复制文本内容", systemImage: "text.alignleft", action: basket.copyTextContents)
+                if !isText {
+                    Button("复制文本内容", systemImage: "text.alignleft", action: basket.copyTextContents)
+                }
             } label: {
-                Label(basket.copiedKind == nil ? "复制" : "已复制",
-                      systemImage: basket.copiedKind == nil ? "doc.on.doc" : "checkmark")
-                    .frame(width: 62, height: 28)
+                Label(basket.copiedKind == nil ? copyTitle : "已复制",
+                      systemImage: basket.copiedKind == nil ? (isText ? "text.alignleft" : "doc.on.doc") : "checkmark")
+                    .frame(width: 78, height: 28)
             } primaryAction: {
                 basket.copyAll()
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("复制\(scope)文件 (⌘C)，点箭头复制路径、文件名或文本")
-            .accessibilityLabel("复制\(scope)文件或选择复制格式")
+            .help(isText ? "按收集顺序复制\(scope)正文，段落之间空一行" : "复制\(scope)文件，点箭头复制路径、文件名或文本")
+            .accessibilityLabel("复制\(scope)\(isText ? "正文" : "文件")或选择复制格式")
             .disabled(busy)
 
             if let requestClear {
@@ -126,14 +131,8 @@ private struct BasketOutputActions: View {
 
             if basket.onPasteRequest != nil {
                 Button {
-                    if basket.requiresRecopy {
-                        switch basket.pasteKind {
-                        case .paths: basket.copyPaths()
-                        case .names: basket.copyNames()
-                        case .text: basket.copyTextContents()
-                        case .files: break
-                        }
-                    } else { basket.pasteAll() }
+                    if basket.requiresRecopy { basket.recopy() }
+                    else { basket.pasteAll() }
                 } label: {
                     Text(basket.requiresRecopy ? "重新复制\(basket.pasteKind.rawValue)" : basket.pasteLabel)
                         .frame(width: compact ? 88 : 94)
@@ -156,8 +155,22 @@ struct FileBasketView: View {
     private var small: Bool { basket.contents.items.count <= 2 }
     private var dividerOpacity: Double { contrast == .increased ? 1 : 0.46 }
     private var empty: Bool { basket.contents.items.isEmpty }
+    private var recent: ScreenshotBatchAction? { basket.collecting ? nil : basket.recentScreenshots }
+    private var scope: String {
+        guard recent != nil else { return basket.scopeLabel }
+        let count = basket.contents.items.count
+        return basket.selection.isEmpty ? "\(count) 项" : "\(basket.selection.count)/\(count)"
+    }
 
     var body: some View {
+        if let picker = basket.screenshotPicker, let batch = basket.recentScreenshots {
+            RecentScreenshotPicker(basket: basket, batch: batch, picker: picker)
+        } else {
+            contents
+        }
+    }
+
+    private var contents: some View {
         VStack(spacing: 0) {
             if confirmingClear {
                 clearConfirmation.padding(.horizontal, 14).padding(.vertical, 8)
@@ -199,13 +212,14 @@ struct FileBasketView: View {
 
     private var grid: some View {
         let folders = basket.contents.sourceLabels
+        let previews = basket.textPreviews
         let layout = BasketGrid(itemCount: basket.contents.items.count)
         return GeometryReader { viewport in
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVGrid(columns: layout.columns, spacing: BasketGrid.gap) {
                         ForEach(basket.contents.items) { item in
-                            BasketTile(item: item, thumbnail: basket.thumbnails[item], folder: folders[item.id],
+                            BasketTile(item: item, thumbnail: basket.thumbnails[item], preview: previews[item], folder: folders[item.id],
                                        selected: basket.selection.contains(item.id), basket: basket, layout: layout)
                         }
                     }
@@ -243,8 +257,9 @@ struct FileBasketView: View {
             HStack(spacing: 9) {
                 Text("中转站").font(.headline).fixedSize()
                 if !empty {
-                    Text(basket.scopeLabel)
+                    Text(scope)
                         .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                        .accessibilityLabel(basket.scopeLabel).help(basket.scopeLabel)
                         .contentTransition(.numericText())
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: basket.selection.count)
                         .lineLimit(1).minimumScaleFactor(0.85)
@@ -254,6 +269,11 @@ struct FileBasketView: View {
             .frame(height: 28)
             .overlay { BasketTitleHandle() }
             if !empty {
+                if let batch = recent {
+                    Button("最近截图 \(batch.count)", systemImage: "photo.stack", action: basket.showRecentScreenshots)
+                        .buttonStyle(.bordered).controlSize(.small).fixedSize()
+                        .accessibilityLabel("预览并多选最近 \(batch.count) 张截图").help("预览与多选最近截图")
+                }
                 if !small {
                     Button(basket.selection.isEmpty ? "全选" : "取消选择") {
                         if basket.selection.isEmpty { basket.selectAll() } else { basket.clearSelection() }
@@ -264,11 +284,17 @@ struct FileBasketView: View {
                 Menu {
                     Button("选择文件或文件夹…", systemImage: "folder", action: basket.chooseFiles)
                     Button("从剪贴板添加", systemImage: "doc.on.clipboard", action: basket.addFromClipboard)
+                    if let batch = recent {
+                        Divider()
+                        Button("预览与多选最近截图…", systemImage: "square.grid.2x2", action: basket.showRecentScreenshots)
+                        Button(batch.title, systemImage: "photo.stack", action: batch.add)
+                        Button("忽略这组截图", action: batch.dismiss)
+                    }
                 } label: {
                     Image(systemName: "plus").frame(width: 28, height: 28).contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help("添加文件或读取剪贴板 (⌘V)").accessibilityLabel("添加项目")
+                .help("添加文件或读取剪贴板").accessibilityLabel("添加项目")
             } else if basket.collecting {
                 Button("取消收集…") { confirmingClear = true }
             }
@@ -295,14 +321,36 @@ struct FileBasketView: View {
 
     private var emptyView: some View {
         VStack(spacing: 12) {
-            Image(systemName: "tray.and.arrow.down")
-                .font(.system(size: 34, weight: .medium))
-                .foregroundStyle(basket.targeted ? Color.accentColor : Color.secondary)
-            Text(basket.targeted ? "松开以添加" : "将文件拖到这里").font(.headline)
+            if let batch = recent, !basket.targeted {
+                HStack {
+                    Label("最近截图", systemImage: "photo.stack").font(.headline)
+                    Text("\(batch.count) 张").foregroundStyle(.secondary).monospacedDigit()
+                    Spacer()
+                    Button("忽略", action: batch.dismiss)
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .help("忽略这组截图，保留本地存档")
+                }
+                .padding(.horizontal, 20)
+                HStack(spacing: 10) {
+                    Button("预览与多选", systemImage: "checkmark.circle", action: basket.showRecentScreenshots)
+                        .buttonStyle(.borderedProminent)
+                    Button("全部加入", action: batch.add).help(batch.title)
+                }
+                Divider().padding(.horizontal, 17)
+            } else {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(.system(size: 34, weight: .medium))
+                    .foregroundStyle(basket.targeted ? Color.accentColor : Color.secondary)
+                Text(basket.targeted ? "松开以添加" : "将文件拖到这里").font(.headline)
+            }
             HStack(spacing: 10) {
-                Button("选择文件…", action: basket.chooseFiles).buttonStyle(.borderedProminent)
+                if recent == nil {
+                    Button("选择文件…", action: basket.chooseFiles).buttonStyle(.borderedProminent)
+                } else {
+                    Button("选择文件…", action: basket.chooseFiles)
+                }
                 Button("从剪贴板添加", action: basket.addFromClipboard)
-                    .help("支持文件、图片和文本 (⌘V)")
+                    .help("支持文件、图片和文本")
             }
         }
     }
@@ -378,6 +426,7 @@ final class BasketMarqueeView: NSView {
     private var marquee: CGRect? { didSet { needsDisplay = true } }
 
     override var isFlipped: Bool { true }
+    override var needsPanelToBecomeKey: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
@@ -423,6 +472,7 @@ final class BasketMarqueeView: NSView {
 private struct BasketTile: View {
     let item: FileBasket.Item
     let thumbnail: NSImage?
+    let preview: String?
     let folder: String?
     let selected: Bool
     let basket: FileBasketController
@@ -436,7 +486,7 @@ private struct BasketTile: View {
         let single = layout.itemCount == 1
         let stack = single ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: folder == nil ? 5 : 2))
         stack {
-            if let preview = basket.textPreviews[item] {
+            if let preview {
                 Image(systemName: "text.quote")
                     .font(.title3).foregroundStyle(.tint)
                 Text(verbatim: preview)
@@ -492,7 +542,7 @@ private struct BasketTile: View {
         }
         .overlay(alignment: .topLeading) {
             if temporary, thumbnail == nil {
-                let beside = !single && basket.textPreviews[item] != nil
+                let beside = !single && preview != nil
                 Image(systemName: "clock")
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(width: 23, height: 23)
@@ -502,10 +552,10 @@ private struct BasketTile: View {
             }
         }
         .overlay { BasketDragHandle(basket: basket, item: item) }
-        .help(item.url.path + (temporary ? "\n临时文件，退出 Mouseaim 后路径失效" : ""))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(basket.textPreviews[item] ?? item.url.lastPathComponent)
+        .accessibilityLabel(preview ?? item.url.lastPathComponent)
         .accessibilityValue(selected ? "已选" : "未选")
+        .accessibilityHint(preview == nil ? item.url.path : "点选后可复制完整正文")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { basket.toggleSelection(item) }
         .accessibilityAction(named: "从中转站移除") { basket.remove(item) }
@@ -521,7 +571,7 @@ private struct BasketTile: View {
             .focused($removeFocused)
             .opacity(hovering || removeFocused ? 1 : 0)
             .allowsHitTesting(hovering || removeFocused)
-            .accessibilityLabel("移除\(item.url.lastPathComponent)")
+            .accessibilityLabel("移除\(preview ?? item.url.lastPathComponent)")
             .help("从中转站移除，保留原文件")
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
@@ -530,7 +580,7 @@ private struct BasketTile: View {
     }
 }
 
-private struct BasketTitleHandle: NSViewRepresentable {
+struct BasketTitleHandle: NSViewRepresentable {
     final class Handle: NSView {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
@@ -554,10 +604,40 @@ private struct BasketDragHandle: NSViewRepresentable {
 /// representations exposes only the first file to Finder and upload targets.
 final class BasketDragSource: NSView, NSDraggingSource {
     weak var basket: FileBasketController?
-    var item: FileBasket.Item?
+    var item: FileBasket.Item? {
+        willSet { if let item, newValue != item { basket?.hoverPreview.dismiss(item) } }
+    }
     private var press: (event: NSEvent, item: FileBasket.Item?)?
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard tracking == nil else { return }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    func hovering(over original: FileBasket.Item) -> Bool {
+        guard item == original, let window, window.isVisible, window.attachedSheet == nil,
+              !isHiddenOrHasHiddenAncestor, NSEvent.pressedMouseButtons == 0 else { return false }
+        return visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if let item, hovering(over: item) { basket?.preview(item, from: self) }
+    }
+    override func mouseExited(with event: NSEvent) {
+        if let item { basket?.hoverPreview.dismiss(item) }
+    }
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let item, newWindow !== window { basket?.hoverPreview.dismiss(item) }
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var needsPanelToBecomeKey: Bool { false }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
     override func mouseDown(with event: NSEvent) { press = (event, item) }
     override func mouseUp(with event: NSEvent) {
@@ -567,7 +647,7 @@ final class BasketDragSource: NSView, NSDraggingSource {
         basket?.toggleSelection(original)
     }
 
-    private enum ItemAction { case copyPath, copyName, reveal, remove }
+    private enum ItemAction { case copyText, copyPath, copyName, reveal, remove }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let item, let basket else { return nil }
@@ -581,6 +661,7 @@ final class BasketDragSource: NSView, NSDraggingSource {
             command.representedObject = (item, action)
             command.isEnabled = action == .remove || (!basket.collecting && !basket.readingText)
         }
+        if basket.isExcerpt(item) { add("复制文本", "text.alignleft", .copyText) }
         add("复制路径", "link", .copyPath)
         add("复制文件名", "doc.on.doc", .copyName)
         menu.addItem(.separator())
@@ -593,6 +674,7 @@ final class BasketDragSource: NSView, NSDraggingSource {
         guard let basket, let (original, action) = sender.representedObject as? (FileBasket.Item, ItemAction),
               basket.contents.items.contains(original) else { return }
         switch action {
+        case .copyText: basket.copyExcerpts(original)
         case .copyPath: basket.copyPaths(original)
         case .copyName: basket.copyNames(original)
         case .reveal: basket.reveal(original)

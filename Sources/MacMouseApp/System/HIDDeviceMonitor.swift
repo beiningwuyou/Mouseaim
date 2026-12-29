@@ -14,6 +14,7 @@ public final class HIDDeviceMonitor {
     private var matchIterator: io_iterator_t = 0
     private var removeIterator: io_iterator_t = 0
     private var isMonitoring = false
+    private var rescan: Task<Void, Never>?
 
     public init() {}
 
@@ -23,6 +24,16 @@ public final class HIDDeviceMonitor {
         devices = found
         onDevicesChanged?(found)
         return found
+    }
+
+    private func scheduleRescan() {
+        guard isMonitoring else { return }
+        rescan?.cancel()
+        rescan = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard let self, self.isMonitoring else { return }
+            self.scanNow()
+        }
     }
 
     public func startMonitoring() {
@@ -43,7 +54,7 @@ public final class HIDDeviceMonitor {
             guard let refcon else { return }
             let monitor = Unmanaged<HIDDeviceMonitor>.fromOpaque(refcon).takeUnretainedValue()
             Task { @MainActor in
-                monitor.scanNow()
+                monitor.scheduleRescan()
             }
         }
 
@@ -83,6 +94,8 @@ public final class HIDDeviceMonitor {
     public func stop() {
         guard isMonitoring else { return }
         isMonitoring = false
+        rescan?.cancel()
+        rescan = nil
         if matchIterator != 0 {
             IOObjectRelease(matchIterator)
             matchIterator = 0
@@ -118,7 +131,8 @@ public final class HIDDeviceMonitor {
                 productName: property(entry, key: kIOHIDProductKey) ?? "",
                 vendorID: property(entry, key: kIOHIDVendorIDKey) ?? 0,
                 productID: property(entry, key: kIOHIDProductIDKey) ?? 0,
-                transportRaw: property(entry, key: kIOHIDTransportKey)
+                transportRaw: property(entry, key: kIOHIDTransportKey),
+                locationID: property(entry, key: kIOHIDLocationIDKey)
             )
             guard reportsMouse(
                 device,
@@ -133,16 +147,19 @@ public final class HIDDeviceMonitor {
 
         return results.sorted { lhs, rhs in
             if lhs.isHarpeAce != rhs.isHarpeAce { return lhs.isHarpeAce }
-            return lhs.productName < rhs.productName
+            return (lhs.productName, lhs.id) < (rhs.productName, rhs.id)
         }
     }
 
     nonisolated static func reportsMouse(_ device: DetectedMouseDevice, primaryPage: Int, primaryUsage: Int,
                                          pairs: [[String: Int]]) -> Bool {
         // Trackpads and tablets may advertise a compatibility mouse as their primary collection.
+        // Magic Mouse can advertise both touch and mouse usage on one interface.
+        // Keep the mouse requirement and never trust a digitizer-only collection.
+        let magicMouse = device.vendorID == 0x05ac && device.productName.localizedCaseInsensitiveContains("Magic Mouse")
         guard device.isExternalMouse, !device.productName.localizedCaseInsensitiveContains("touchpad"),
               primaryPage != kHIDPage_Digitizer,
-              !pairs.contains(where: { $0[kIOHIDDeviceUsagePageKey] == kHIDPage_Digitizer }) else { return false }
+              magicMouse || !pairs.contains(where: { $0[kIOHIDDeviceUsagePageKey] == kHIDPage_Digitizer }) else { return false }
 
         // A composite receiver may list the keyboard first. Both parts of the
         // mouse usage must occur in the same collection.

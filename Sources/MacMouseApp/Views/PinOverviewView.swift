@@ -114,7 +114,7 @@ struct PinOverviewView: View {
             }
             .buttonStyle(.plain).foregroundStyle(.secondary)
             .accessibilityLabel("关闭贴图总览")
-            .help("返回桌面，保留贴图 (Esc)")
+            .help("返回桌面，保留贴图")
         }
         .frame(height: PinOverviewLayout.toolbarHeight)
         .padding(.leading, 16).padding(.trailing, 10)

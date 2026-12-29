@@ -114,22 +114,29 @@ private struct BasketError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// Only the explicit “复制文本内容” action reads files. Return one complete
-/// payload so a failed read never replaces the clipboard with a partial batch.
+/// An excerpt already has its original text. Only the explicit “复制文本内容”
+/// command needs to open user files. Prepare the entire batch before publishing.
 public enum BasketText {
     private static let fileLimit = 2 * 1024 * 1024
     private static let totalLimit = 8 * 1024 * 1024
 
-    public static func combined(_ items: [FileBasket.Item]) throws -> String {
+    public static func combined(_ items: [FileBasket.Item], excerpts: [FileBasket.Item: String] = [:]) throws -> String {
         guard !items.isEmpty else { throw BasketError("请先收集文本文件。") }
         var output = ""
         for (index, item) in items.enumerated() {
             try Task.checkCancellation()
+            if index > 0 { output += "\n\n" }
+            if let text = excerpts[item] {
+                guard text.utf8.count <= totalLimit - output.utf8.count else {
+                    throw BasketError("合并文本超过 8 MB，请分批复制。")
+                }
+                output += text
+                continue
+            }
             if items.count > 1 {
                 guard item.url.path.rangeOfCharacter(from: .newlines) == nil else {
                     throw BasketError("文件路径含换行，无法合并文本。")
                 }
-                if index > 0 { output += "\n\n" }
                 output += "--- \(item.url.path) ---\n"
             }
             output += try read(item, remaining: totalLimit - output.utf8.count)

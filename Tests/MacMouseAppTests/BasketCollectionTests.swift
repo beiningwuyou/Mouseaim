@@ -50,6 +50,105 @@ private final class BasketFixture {
 
 final class BasketCollectionTests: XCTestCase {
     @MainActor
+    func testScreenshotPickerUsesPointerActionsAndLeavesKeyboardEventsAlone() async throws {
+        _ = NSApplication.shared
+        let f = BasketFixture()
+        defer { f.end() }
+        let basket = f.basket
+        let shots = ScreenshotBatch { _ in true }
+        shots.connect(to: basket)
+        let first = UUID(), second = UUID()
+        shots.append(first, png: try f.png(gray: 0.2))
+        shots.append(second, png: try f.png(gray: 0.7))
+        basket.add([try f.file("最初的文件.txt")])
+        let stamp = f.board.changeCount
+        let originalSize = basket.panelSize
+        let panel = BasketPanel(contentRect: CGRect(origin: .zero, size: originalSize),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.basket = basket
+        func assertPassedThrough(_ code: UInt16, _ text: String = "", command: Bool = false) throws {
+            let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: command ? .command : [], timestamp: 0, windowNumber: panel.windowNumber,
+                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
+            XCTAssertFalse(panel.performKeyEquivalent(with: key))
+        }
+        basket.showRecentScreenshots()
+        let gridSize = basket.panelSize
+        XCTAssertGreaterThan(gridSize.width, originalSize.width)
+        try assertPassedThrough(0, "a", command: true)
+        XCTAssertEqual(basket.screenshotPicker?.selection, [])
+        basket.selectAllScreenshots()
+        XCTAssertEqual(basket.screenshotPicker?.selection, [first, second])
+        XCTAssertTrue(basket.selection.isEmpty)
+        try assertPassedThrough(8, "c", command: true)
+        try assertPassedThrough(9, "v", command: true)
+        XCTAssertEqual(f.board.changeCount, stamp)
+        XCTAssertFalse(basket.collecting)
+        basket.previewScreenshot(first)
+        XCTAssertGreaterThan(basket.panelSize.height, gridSize.height)
+        try assertPassedThrough(124)
+        XCTAssertEqual(basket.screenshotPicker?.previewID, first)
+        basket.stepScreenshotPreview(1)
+        XCTAssertEqual(basket.screenshotPicker?.previewID, second)
+        try assertPassedThrough(49, " ")
+        XCTAssertEqual(basket.screenshotPicker?.selection, [first, second])
+        basket.toggleScreenshot(second)
+        XCTAssertEqual(basket.screenshotPicker?.selection, [first])
+        try assertPassedThrough(53)
+        XCTAssertEqual(basket.screenshotPicker?.previewID, second)
+        basket.previewScreenshot(nil)
+        XCTAssertNil(basket.screenshotPicker?.previewID)
+        XCTAssertEqual(basket.panelSize, gridSize)
+        try assertPassedThrough(36)
+        XCTAssertFalse(basket.collecting)
+        basket.addSelectedScreenshots()
+        try await f.finishWrites()
+        XCTAssertTrue(basket.hasCollectedImage(first))
+        XCTAssertFalse(basket.hasCollectedImage(second))
+        XCTAssertNil(basket.screenshotPicker)
+        XCTAssertEqual(basket.contents.items.count, 2)
+        basket.showRecentScreenshots()
+        try assertPassedThrough(53)
+        XCTAssertNotNil(basket.screenshotPicker)
+        basket.cancelScreenshotPicker()
+        XCTAssertNil(basket.screenshotPicker)
+        XCTAssertEqual(basket.panelSize, BasketGrid.panelSize(for: 2))
+        XCTAssertEqual(f.board.changeCount, stamp)
+    }
+
+    @MainActor
+    func testScreenshotPickerChecksOnlyChosenEditorsAndForgetsUnavailableShots() async throws {
+        let f = BasketFixture()
+        defer { f.end() }
+        let basket = f.basket
+        let first = UUID(), editing = UUID(), last = UUID()
+        let shots = ScreenshotBatch(countLimit: 2) { $0 != editing }
+        shots.connect(to: basket)
+        let png = try f.png(gray: 0.4)
+        shots.append(first, png: png)
+        shots.append(editing, png: png)
+        basket.showRecentScreenshots()
+        basket.selectAllScreenshots()
+        basket.previewScreenshot(first)
+        basket.addSelectedScreenshots()
+        XCTAssertFalse(basket.collecting)
+        XCTAssertEqual(basket.screenshotPicker?.selection, [first, editing])
+        shots.append(last, png: png)
+        XCTAssertEqual(basket.screenshotPicker?.selection, [editing])
+        XCTAssertNil(basket.screenshotPicker?.previewID)
+        basket.clearScreenshotSelection()
+        basket.toggleScreenshot(last)
+        basket.addSelectedScreenshots()
+        try await f.finishWrites()
+        XCTAssertTrue(basket.hasCollectedImage(last))
+        XCTAssertEqual(basket.recentScreenshots?.items.map(\.id), [editing])
+        basket.showRecentScreenshots()
+        shots.connect(to: nil)
+        XCTAssertNil(basket.screenshotPicker)
+        XCTAssertNil(basket.recentScreenshots)
+    }
+
+    @MainActor
     func testWebSelectionAndVisibleImageKeepGestureOrderAndLeavePasteboardAlone() async throws {
         let f = BasketFixture()
         defer { f.end() }
@@ -337,6 +436,66 @@ final class BasketCollectionTests: XCTestCase {
         XCTAssertEqual(f.basket.contents.urls, urls)
         XCTAssertEqual(f.board.changeCount, stamp)
         XCTAssertFalse(f.basket.requiresRecopy)
+    }
+
+    @MainActor
+    func testScreenshotBatchKeepsOrderLatestEditsAndDistinctIDsWithoutRecopying() async throws {
+        let f = BasketFixture()
+        defer { f.end() }
+        let basket = f.basket
+        let stamp = f.board.changeCount
+        let raw = try f.png(gray: 1), masked = try f.png(gray: 0)
+        let first = UUID(), second = UUID(), third = UUID()
+        let batch = [(first, raw), (second, raw), (first, raw), (third, raw)]
+        var notices: [String] = []
+        var added: [UUID] = []
+        basket.onFeedback = { notices.append($0) }
+        basket.onImageAdded = { added.append($0) }
+        basket.collectScreenshots(batch)
+        basket.refreshCollectedImage(masked, id: second)
+        basket.collectScreenshots(batch)
+        XCTAssertTrue(added.isEmpty)
+        XCTAssertTrue(notices.isEmpty)
+        try await f.finishWrites()
+        let urls = basket.contents.urls
+        XCTAssertEqual(try urls.map { try Data(contentsOf: $0) }, [raw, masked, raw])
+        XCTAssertEqual(added, [first, second, third])
+        XCTAssertEqual(notices, ["已收集 3 张截图 · 共 3 项"])
+
+        basket.collectScreenshots(batch)
+        XCTAssertFalse(basket.collecting)
+        XCTAssertEqual(notices.last, "截图已在中转站中")
+        XCTAssertEqual(basket.contents.urls, urls)
+        XCTAssertEqual(added, [first, second, third])
+        XCTAssertEqual(f.board.changeCount, stamp)
+    }
+
+    @MainActor
+    func testImageReceiptsExcludeFailedClearedAndUnidentifiedWrites() async throws {
+        let f = BasketFixture()
+        defer { f.end() }
+        let basket = f.basket
+        let png = try f.png(gray: 0.5)
+        let valid = UUID(), failed = UUID(), pin = UUID(), single = UUID()
+        var added: [UUID] = []
+        var notices: [String] = []
+        basket.onImageAdded = { added.append($0) }
+        basket.onFeedback = { notices.append($0) }
+        basket.collectScreenshots([(UUID(), png)])
+        basket.clear()
+        basket.collectScreenshots([(failed, Data()), (valid, png)])
+        basket.collectImages([(pin, png)])
+        basket.addImage(png, id: single)
+        basket.addImage(png)
+        try await f.finishWrites()
+        XCTAssertFalse(basket.hasCollectedImage(failed))
+        XCTAssertEqual(added, [valid, pin, single])
+        XCTAssertEqual(basket.contents.items.count, 4)
+        XCTAssertEqual(notices, ["已收集 1 张贴图、1 张截图 · 共 4 项"])
+
+        basket.refreshCollectedImage(try f.png(gray: 0.1), id: single)
+        try await f.finishWrites()
+        XCTAssertEqual(added, [valid, pin, single, single])
     }
 
     @MainActor

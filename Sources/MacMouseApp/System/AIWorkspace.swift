@@ -4,22 +4,25 @@ import SwiftUI
 @MainActor
 final class AIWorkspace: ObservableObject {
     @Published private(set) var settings = AISettings()
+    @Published var skillCategory: AISkillsView.Category = .local
     @Published private(set) var points: [AIPoint] = []
-    @Published private(set) var catalog = AIModelCatalog()
+    @Published private(set) var catalog: AIModelCatalog
     @Published private(set) var otherTools: [String] = []
     @Published private(set) var scanning = false
     @Published private(set) var message: String?
     @Published private(set) var checkResults: [String: String] = [:]
     @Published private(set) var checking: String?
     var openSettings: ((SettingsSection) -> Void)?
+    let privacy: PrivacyControls
     private let store: AISettingsStore
     private let preferences: UserDefaults?
-    let live: Bool
+    private let live: Bool
     fileprivate let codexOrganizer = CodexOrganizer()
     private static let fastOrganizerKey = "ai.organizerFastCodex"
     @Published var fastOrganizer: Bool {
         didSet {
             preferences?.set(fastOrganizer, forKey: Self.fastOrganizerKey)
+            refreshOrganizerDraft()
             prepareOrganizer()
         }
     }
@@ -30,9 +33,12 @@ final class AIWorkspace: ObservableObject {
     private var session: AISession?
     private var standby: (window: AIFloatingPanel, session: AISession)?
     private var staging: Task<Void, Never>?
+    private var replacement: Task<Void, Never>?
     @Published private(set) var suspendedSession: AISession?
 
-    init(directory: URL, live: Bool, preferences: UserDefaults? = nil) {
+    init(directory: URL, live: Bool, preferences: UserDefaults? = nil, catalog: AIModelCatalog = .init()) {
+        self.catalog = catalog
+        privacy = PrivacyControls(defaults: preferences)
         self.live = live
         self.preferences = preferences
         fastOrganizer = preferences?.bool(forKey: Self.fastOrganizerKey) ?? false
@@ -47,7 +53,7 @@ final class AIWorkspace: ObservableObject {
 
     var available: [AIPoint] { points.filter { !settings.disabled.contains($0.id) } }
     func point(_ id: String?, for skill: AISkill? = nil) -> AIPoint? {
-        guard let point = available.first(where: { $0.id == id }) else { return nil }
+        guard skill?.isLocal != true, let point = available.first(where: { $0.id == id }) else { return nil }
         return catalog.configured(point, settings: settings, for: skill)
     }
 
@@ -57,19 +63,24 @@ final class AIWorkspace: ObservableObject {
         change(&next)
         do {
             try store.save(next)
-            if next.disabled != settings.disabled || next.paths != settings.paths || next.models != settings.models || next.efforts != settings.efforts {
+            if next.disabled != settings.disabled || next.paths != settings.paths || next.models != settings.models || next.efforts != settings.efforts ||
+                next.codexSpeedPreferred != settings.codexSpeedPreferred {
                 stopCheck()
                 session?.cancel()
                 checkResults = [:]
             }
             let previous = settings
             settings = next
+            refreshOrganizerDraft()
             if previous.paths["codex"] != next.paths["codex"] {
                 codexOrganizer.stop()
             } else { prepareOrganizer() }
-            if let suspendedSession, let skill = suspendedSession.skill, previous.skills.contains(skill) {
-                let edited = next.skills.first { $0.id == skill.id }
-                if edited != skill { suspendedSession.prepare(edited, in: self, preserveInput: true) }
+            if let suspendedSession, let skill = suspendedSession.skill, previous.panelSkills.contains(skill) {
+                let edited = next.panelSkills.first { $0.id == skill.id }
+                // Removing a local recipe must not turn a retained local input into a question.
+                if edited != skill, edited != nil || !skill.isLocal {
+                    suspendedSession.prepare(edited, in: self, preserveInput: true)
+                }
             }
             message = nil
             return true
@@ -108,13 +119,17 @@ final class AIWorkspace: ObservableObject {
         }
     }
 
-    func setService(_ id: String, path: String, model: String, effort: String = "", enabled: Bool, makeDefault: Bool) async throws {
+    func setService(_ id: String, path: String, model: String, effort: String = "", enabled: Bool,
+                    makeDefault: Bool, codexSpeedPreferred: Bool? = nil) async throws {
         guard !scanning, !AIPoint.isCustom(id) || !path.isEmpty else { throw CocoaError(.fileReadUnknown) }
         if enabled && !path.isEmpty { _ = try await AIDiscovery.inspect(path: path, id: id) }
         try Task.checkCancellation()
         guard update({ new in
             new.models[id] = model.isEmpty ? nil : model
             new.setEffort(effort, for: id)
+            if id == "codex", let codexSpeedPreferred {
+                new.codexSpeedPreferred = codexSpeedPreferred ? true : nil
+            }
             new.paths[id] = path.isEmpty ? nil : path
             if enabled { new.disabled.remove(id) } else { new.disabled.insert(id) }
             if makeDefault && enabled { new.defaultService = id }
@@ -187,7 +202,7 @@ final class AIWorkspace: ObservableObject {
             if retained.serviceID == nil {
                 retained.serviceID = settings.service(for: retained.skill, available: available)
             }
-            retained.feedback = "已保留输入，请确认服务后再运行。"
+            retained.feedback = retained.skill?.isLocal == true ? "已保留输入，点「处理」可在本机重新运行。" : "已保留输入，请确认服务后再运行。"
             return retained
         }
         let fresh = AISession()
@@ -209,11 +224,25 @@ final class AIWorkspace: ObservableObject {
         return skill
     }
 
+    private func refreshOrganizerDraft() {
+        guard let draft = suspendedSession, draft.skill?.id == AISkill.organizeSelection.id,
+              draft.skill != organizer else { return }
+        draft.prepare(organizer, in: self, preserveInput: true)
+    }
+
+    fileprivate var fastCodexText: Bool {
+        settings.codexSpeedPreferred == true && catalog.fastCodex != nil
+    }
+
     func prepareOrganizer() {
         guard live else { return }
         let skill = organizer
         let builtIn = skill.id == AISkill.organizeSelection.id
-        codexOrganizer.warm(fastOrganizer && builtIn ? point("codex", for: skill) : nil)
+        if fastCodexText && settings.defaultService == "codex" {
+            codexOrganizer.warm(point("codex"), purpose: .text)
+        } else {
+            codexOrganizer.warm(fastOrganizer && builtIn ? point("codex", for: skill) : nil)
+        }
         let service = settings.service(for: skill, available: available)
         if let standby, standby.session.skill == skill, standby.session.serviceID == service { return }
         discardStandby()
@@ -245,20 +274,23 @@ final class AIWorkspace: ObservableObject {
     }
 
     func organizeSelection(at location: NSPoint = NSEvent.mouseLocation) {
-        let skill = organizer
-        let service = settings.service(for: skill, available: available)
-        guard skill.id == AISkill.organizeSelection.id, suspendedSession == nil,
-              session?.running != true, session?.hasDraft != true,
-              let endpoint = point(service, for: skill),
-              let screen = NSScreen.screens.first(where: { $0.frame.contains(location) }) ?? NSScreen.main,
-              let front = NSWorkspace.shared.frontmostApplication else {
-            runQuick(skill, at: location)
-            return
-        }
+        runQuick(organizer, at: location, organizing: true)
+    }
 
-        if standby?.session.skill != skill || standby?.session.serviceID != service { discardStandby() }
-        let (window, fresh) = standby ?? makeStandby(skill)
-        standby = nil
+    private enum SelectionAction { case organize, quick, preview }
+
+    private func showSelection(_ skill: AISkill, from front: NSRunningApplication, at location: NSPoint,
+                               on screen: NSScreen, action: SelectionAction) {
+        let service = settings.service(for: skill, available: available)
+        let endpoint = point(service, for: skill)
+        let (window, fresh): (AIFloatingPanel, AISession)
+        if action == .organize, let prepared = standby, prepared.session.skill == skill,
+           prepared.session.serviceID == service {
+            (window, fresh) = prepared
+            standby = nil
+        } else {
+            (window, fresh) = makeStandby(skill)
+        }
         dismiss()
         panel = window
         session = fresh
@@ -275,11 +307,20 @@ final class AIWorkspace: ObservableObject {
                 return
             }
             if fresh.input.isEmpty {
-                fresh.feedback = "没有读到选中文本。可重新选择，或粘贴后运行。"
-            } else if self.organizer == skill, self.point(fresh.serviceID, for: skill) == endpoint {
-                fresh.run(using: endpoint)
-            } else {
-                fresh.feedback = "服务或整理方式已变更，请确认后运行。"
+                let hint = front.bundleIdentifier == "com.apple.finder"
+                    ? "请在访达选中一个文本文件，或将文件拖入面板。"
+                    : "没有读到选中文本。可重新选择，或粘贴后运行。"
+                fresh.feedback = fresh.feedback ?? hint
+            } else if action != .preview {
+                let current = action == .organize ? self.organizer == skill : self.quickSkills.contains(skill)
+                if current, fresh.skill == skill, fresh.serviceID == service,
+                   self.settings.service(for: skill, available: self.available) == service,
+                   self.point(service, for: skill) == endpoint {
+                    // The organizer has no file disclosure in its wheel label.
+                    fresh.run(using: endpoint, preview: action == .organize && fresh.fileName != nil)
+                } else {
+                    fresh.feedback = "服务或 Skill 已变更，请确认后运行。"
+                }
             }
             Task { @MainActor [weak self, weak window] in
                 await Task.yield()
@@ -292,23 +333,28 @@ final class AIWorkspace: ObservableObject {
         window.orderFrontRegardless()
     }
 
-    private func runQuick(_ skill: AISkill, at location: NSPoint) {
-        // Only a fresh, deliberate selection can be submitted on invocation.
-        // A retained draft, clipboard or manual input always waits for review.
+    private func runQuick(_ skill: AISkill, at location: NSPoint, organizing: Bool = false) {
+        // Only a fresh, deliberate selection can be sent. Local recipes may
+        // also transform a fresh clipboard read, never an existing draft.
         guard suspendedSession == nil, session?.running != true, session?.hasDraft != true else {
             show(at: location)
             if session?.running != true { session?.feedback = "已保留草稿。关闭面板后可重新处理选区。" }
             return
         }
-        let old = session
-        show(skill: skill, at: location)
-        guard let session, old !== session, skill.input == .selection else { return }
-        guard let endpoint = point(session.serviceID, for: session.skill) else { return }
-        if !session.input.isEmpty {
-            session.run(using: endpoint)
+        if skill.input == .selection, let front = NSWorkspace.shared.frontmostApplication,
+           let screen = NSScreen.screens.first(where: { $0.frame.contains(location) }) ?? NSScreen.main {
+            showSelection(skill, from: front, at: location, on: screen, action: organizing ? .organize : .quick)
             return
         }
-        session.feedback = "没有读到选中文本。可重新选择，或粘贴后运行。"
+        let old = session
+        show(skill: skill, at: location)
+        guard let session, old !== session, session.skill == skill,
+              skill.input == .selection || (skill.isLocal && skill.input == .clipboard) else { return }
+        if !session.input.isEmpty {
+            session.run(using: point(session.serviceID, for: skill))
+        } else if session.feedback == nil {
+            session.feedback = "没有读到选中文本。可重新选择，或粘贴后运行。"
+        }
     }
 
     /// Opening this preview never reads the clipboard, replaces a selection or starts a CLI.
@@ -343,6 +389,11 @@ final class AIWorkspace: ObservableObject {
             }
             panel.makeKeyAndOrderFront(nil)
             panel.focusText()
+            return
+        }
+        if suspendedSession == nil, let selected = skill ?? settings.preferredSkill, selected.input == .selection,
+           let front = NSWorkspace.shared.frontmostApplication {
+            showSelection(selected, from: front, at: location, on: screen, action: .preview)
             return
         }
         let session = sessionForPanel(skill: skill)
@@ -407,24 +458,42 @@ final class AIWorkspace: ObservableObject {
     }
 
     fileprivate func submit() {
-        guard let session, let endpoint = point(session.serviceID, for: session.skill) else { return }
-        session.run(using: endpoint)
+        guard let session else { return }
+        session.run(using: point(session.serviceID, for: session.skill))
+    }
+
+    fileprivate func cancelReview() -> Bool {
+        guard let session, session.review != nil else { return false }
+        session.cancelReview()
+        return true
     }
 
     func replace() {
-        guard let session, let panel, session.canReplace, !session.result.isEmpty else { return }
+        guard replacement == nil, let session, let panel, !session.running,
+              session.canReplace, !session.result.isEmpty else { return }
+        let text = session.result
+        session.canReplace = false
         panel.orderOut(nil)
-        do {
-            try session.bridge.replaceSelection(with: session.result)
-            dismiss()
-        } catch {
-            session.canReplace = false
-            session.feedback = error.localizedDescription
-            panel.makeKeyAndOrderFront(nil)
+        replacement = Task { @MainActor [weak self, weak session, weak panel] in
+            guard let self, let session, let panel, self.session === session, self.panel === panel,
+                  !Task.isCancelled else { return }
+            do {
+                try await session.bridge.replaceSelection(with: text)
+                guard !Task.isCancelled, self.session === session, self.panel === panel else { return }
+                self.dismiss()
+            } catch {
+                guard !Task.isCancelled, self.session === session, self.panel === panel else { return }
+                self.replacement = nil
+                session.feedback = error.localizedDescription
+                // The user may now be typing into a different app. Leave focus there.
+                panel.orderFrontRegardless()
+            }
         }
     }
 
     func dismiss() {
+        replacement?.cancel()
+        replacement = nil
         suspendedSession = nil
         session?.cancel()
         session?.bridge.reset()
@@ -444,9 +513,17 @@ final class AIWorkspace: ObservableObject {
 
 @MainActor
 final class AISession: ObservableObject {
+    struct SendReview: Equatable {
+        let endpoint: AIPoint
+        let skill: AISkill?
+        let prompt: String
+        var model: String { endpoint.model.isEmpty ? "命令行工具的默认模型" : endpoint.model }
+    }
+    @Published private(set) var review: SendReview?
     @Published var skill: AISkill?
     @Published var serviceID: String?
     @Published var input = ""
+    @Published private(set) var fileName: String?
     @Published var result = ""
     @Published private(set) var partialResult = ""
     @Published var canReplace = false
@@ -456,17 +533,23 @@ final class AISession: ObservableObject {
     private var job: Task<Void, Never>?
     private weak var workspace: AIWorkspace?
     private var source: AISkill.Input = .manual
-    var hasDraft: Bool { source == .manual && !input.isEmpty && result.isEmpty }
-    var readingSelection: Bool { running && input.isEmpty }
+    private var selectedApp: String?
+    private static let selectionDenied = "已禁止读取该应用的选文。可手动输入，或在「隐私与数据」中调整。"
+    var hasDraft: Bool { review != nil || (source == .manual && !input.isEmpty && result.isEmpty) }
+    @Published private(set) var importingFile = false
+    var readingSelection: Bool { running && input.isEmpty && !importingFile }
 
     init(bridge: AITextBridge = AITextBridge()) {
         self.bridge = bridge
     }
 
     func detachSelection() {
+        review = nil
         bridge.reset()
         canReplace = false
         source = .manual
+        selectedApp = nil
+        fileName = nil
     }
 
     func editInput(_ text: String) {
@@ -493,15 +576,49 @@ final class AISession: ObservableObject {
     }
 
     func readSelection(from front: NSRunningApplication, completion: @escaping @MainActor () -> Void) {
+        readSelection(app: front.bundleIdentifier, read: { [bridge] in
+            try await bridge.captureInput(for: front)
+        }, completion: completion)
+    }
+
+    func readSelection(app: String?, read: @escaping @MainActor () async throws -> AITextBridge.Input?,
+                       completion: @escaping @MainActor () -> Void) {
         guard readingSelection, job == nil else { return }
         job = startInteractive { [weak self] in
             guard let self else { return }
-            let text = await bridge.captureSelection(for: front)
+            let allowed = workspace?.privacy.allows(.selection, app: app) == true
+            var captured: AITextBridge.Input?
+            do {
+                if allowed { captured = try await read() }
+            } catch let error as FinderBasketSelection.Failure {
+                guard !Task.isCancelled else { return }
+                feedback = switch error {
+                case .changed: "访达选区已改变，请重新选择文件。"
+                case .unavailable: "无法读取访达选区。请将文本文件拖入面板。"
+                case .permission: "请在「隐私与安全 → 自动化」中允许访问访达，或将文本文件拖入面板。"
+                case .retry: "已获访达权限，请重新选择文件并再次运行。"
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                feedback = error.localizedDescription
+            }
             guard !Task.isCancelled, readingSelection else { return }
-            if let text {
+            if !allowed || workspace?.privacy.allows(.selection, app: app) != true {
+                bridge.reset()
+                feedback = Self.selectionDenied
+            } else if let captured {
                 source = .selection
-                input = text
-                canReplace = bridge.canReplace
+                selectedApp = app
+                switch captured {
+                case .text(let text):
+                    input = text
+                    canReplace = bridge.canReplace
+                case .file(let file):
+                    bridge.reset()
+                    canReplace = false
+                    fileName = file.name
+                    input = file.text
+                }
             }
             job = nil
             running = false
@@ -510,7 +627,7 @@ final class AISession: ObservableObject {
     }
 
     func prepare(_ next: AISkill?, in ai: AIWorkspace, preserveInput: Bool = false) {
-        guard !running else { return }
+        guard !running, review == nil else { return }
         workspace = ai
         let keep = preserveInput && !input.isEmpty
         if keep && next == skill { return }
@@ -522,7 +639,7 @@ final class AISession: ObservableObject {
         if keep {
             // A different input rule must not overwrite a draft or bind its
             // result to a newly focused app's selection.
-            if newSource != source {
+            if newSource != source, fileName == nil {
                 detachSelection()
                 feedback = "已保留当前输入。"
             }
@@ -532,8 +649,16 @@ final class AISession: ObservableObject {
         input = ""
         switch newSource {
         case .selection:
-            if let text = bridge.captureSelection() {
+            guard let front = NSWorkspace.shared.frontmostApplication else { return }
+            guard ai.privacy.allows(.selection, app: front.bundleIdentifier) else {
+                feedback = Self.selectionDenied
+                return
+            }
+            // Finder requires an asynchronous, typed selection read before the
+            // panel takes focus. Never fall back to inserting its AX file path.
+            if front.bundleIdentifier != "com.apple.finder", let text = bridge.captureSelection(from: front) {
                 source = .selection
+                selectedApp = front.bundleIdentifier
                 input = text
                 canReplace = bridge.canReplace
             }
@@ -542,10 +667,50 @@ final class AISession: ObservableObject {
         }
     }
 
+    func pasteInput() {
+        if let board = bridge.clipboardFileBoard { importFiles(from: board) }
+        else { readClipboard() }
+    }
+
+    // Dragging or pasting a file prepares a manual draft. It is never a
+    // shortcut invocation and must not start a request or overwrite a draft.
+    func importFiles(from board: NSPasteboard) {
+        guard !running, review == nil else { return }
+        guard !hasDraft else {
+            feedback = "已保留草稿。请先清空输入，再导入文件。"
+            return
+        }
+        let urls: [URL]
+        do { urls = try AITextBridge.fileURLs(from: board) }
+        catch { feedback = error.localizedDescription; return }
+        importingFile = true
+        running = true
+        feedback = nil
+        job = startInteractive { [weak self] in
+            guard let self else { return }
+            do {
+                let file = try await AIFileInput.read(urls)
+                guard !Task.isCancelled else { return }
+                detachSelection()
+                result = ""
+                input = file.text
+                fileName = file.name
+                feedback = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                feedback = error.localizedDescription
+            }
+            importingFile = false
+            running = false
+            job = nil
+        }
+    }
+
     func readClipboard() {
-        guard !running else { return }
+        guard !running, review == nil else { return }
         do {
             let text = try bridge.readClipboardText()
+            detachSelection()
             source = .clipboard
             canReplace = false
             result = ""
@@ -556,38 +721,93 @@ final class AISession: ObservableObject {
         }
     }
 
-    func run(using point: AIPoint) {
-        guard !running, !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    private func permittedSource() -> Bool {
+        guard source != .selection || workspace?.privacy.allows(.selection, app: selectedApp) == true else {
+            detachSelection()
+            input = ""
+            feedback = Self.selectionDenied
+            return false
+        }
+        return true
+    }
+
+    func run(using point: AIPoint?, preview: Bool = false) {
+        guard !running, review == nil, permittedSource(),
+              !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let skill, let operations = skill.operations {
+            guard skill.isValid else {
+                feedback = "请检查本机处理步骤。"
+                return
+            }
+            let text = input
+            process { try await TextOperation.process(operations, text: text) }
+            return
+        }
+        guard let point else {
+            feedback = "请先选择可用的 AI 服务。"
+            return
+        }
         let prompt = skill == nil ? input : skill?.prompt(with: input)
         guard input.utf8.count <= 65536, let prompt else {
             feedback = "文本过长，请缩短输入或减少提示词里的占位符。"
             return
         }
-        let stamp = skill?.output == .copy ? NSPasteboard.general.changeCount : nil
-        let fast = point.id == "codex" && skill?.id == AISkill.organizeSelection.id &&
-            skill?.serviceID == "codex" && workspace?.fastOrganizer == true
-        let organizer = fast ? workspace?.codexOrganizer : nil
+        let current = workspace?.settings.skills.first { $0.id == skill?.id }
+        let organizer = skill?.id == AISkill.organizeSelection.id ? workspace?.organizer : nil
+        if preview || skill?.sending == .confirm || current?.sending == .confirm || organizer?.sending == .confirm {
+            review = SendReview(endpoint: point, skill: skill, prompt: prompt)
+            feedback = nil
+            return
+        }
+        generate(prompt, using: point)
+    }
+
+    func cancelReview() { review = nil }
+
+    func confirmSend() {
+        guard let pending = review, !running else { return }
+        review = nil
+        guard permittedSource() else { return }
+        let prompt = skill == nil ? input : skill?.prompt(with: input)
+        guard pending.skill == skill, prompt?.utf8.elementsEqual(pending.prompt.utf8) == true,
+              workspace?.point(serviceID, for: skill) == pending.endpoint else {
+            feedback = "服务、模型或内容已变化，请重新预览。"
+            return
+        }
+        generate(pending.prompt, using: pending.endpoint)
+    }
+
+    private func generate(_ prompt: String, using point: AIPoint) {
+        let rewrite = skill?.id == AISkill.organizeSelection.id
+        let fastRewrite = rewrite && skill?.serviceID == "codex" && workspace?.fastOrganizer == true
+        let streaming = point.id == "codex" && (fastRewrite || workspace?.fastCodexText == true)
+        let organizer = streaming ? workspace?.codexOrganizer : nil
+        process { [weak self] in
+            if let organizer {
+                return try await organizer.generate(prompt, using: point, purpose: rewrite ? .rewrite : .text) { [weak self] text in
+                    guard !Task.isCancelled, self?.running == true else { return }
+                    self?.partialResult = text
+                }
+            }
+            return try await AIEngine.generate(prompt, using: point)
+        }
+    }
+
+    private func process(_ operation: @escaping @MainActor @Sendable () async throws -> String) {
+        let stamp = skill?.output == .copy ? bridge.clipboardChangeCount : nil
         running = true
         feedback = nil
         result = ""
         partialResult = ""
         job = startInteractive { [weak self] in
             do {
-                let answer: String
-                if let organizer {
-                    answer = try await organizer.generate(prompt, using: point) { [weak self] text in
-                        guard !Task.isCancelled, self?.running == true else { return }
-                        self?.partialResult = text
-                    }
-                } else {
-                    answer = try await AIEngine.generate(prompt, using: point)
-                }
+                let answer = try await operation()
                 guard let self, !Task.isCancelled else { return }
                 self.result = answer
                 self.partialResult = ""
                 self.running = false
                 if let stamp {
-                    if stamp == NSPasteboard.general.changeCount { self.copy() }
+                    if stamp == self.bridge.clipboardChangeCount { self.copy() }
                     else { self.feedback = "剪贴板有新内容，已跳过自动复制。" }
                 }
             } catch {
@@ -608,10 +828,19 @@ final class AISession: ObservableObject {
         } catch { feedback = error.localizedDescription }
     }
     func cancel() {
+        review = nil
+        importingFile = false
         job?.cancel()
         job = nil
         partialResult = ""
         running = false
+    }
+}
+
+extension TextOperation {
+    @concurrent static func process(_ operations: [Self], text: String) async throws -> String {
+        try Task.checkCancellation()
+        return try apply(operations, to: text)
     }
 }
 
@@ -638,25 +867,4 @@ private final class AIFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func performClose(_ sender: Any?) { workspace?.dismiss() }
-    // A nonactivating NSPanel may have no menu bar to dispatch SwiftUI shortcuts.
-    private func handleSubmit(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
-              (firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
-        if !event.isARepeat { workspace?.submit() }
-        return true
-    }
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        handleSubmit(event) || super.performKeyEquivalent(with: event)
-    }
-    override func sendEvent(_ event: NSEvent) {
-        if handleSubmit(event) { return }
-        if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
-            if event.keyCode == 53 || (event.keyCode == 13 && event.modifierFlags.contains(.command)) {
-                workspace?.dismiss()
-                return
-            }
-        }
-        super.sendEvent(event)
-    }
 }

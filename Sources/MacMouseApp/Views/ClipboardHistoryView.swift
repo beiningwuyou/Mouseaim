@@ -54,6 +54,9 @@ struct ClipboardHistoryView: View {
                 Text("\(history.buffer.entries.count) 条").font(.callout).monospacedDigit()
                     .foregroundStyle(.secondary)
                 Spacer()
+                if history.enabled, let privacy = history.privacy {
+                    ClipboardPauseMenu(privacy: privacy)
+                }
                 if !history.buffer.entries.isEmpty {
                     Button("清空…") { history.confirmingClear = true }
                         .buttonStyle(.borderless)
@@ -68,7 +71,7 @@ struct ClipboardHistoryView: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .accessibilityLabel("关闭")
-            .help("关闭 (Esc)")
+            .help("关闭")
         }
         .frame(minHeight: 28)
         .padding(.leading, 6)
@@ -107,40 +110,49 @@ struct ClipboardHistoryView: View {
                 ContentUnavailableView("未找到记录", systemImage: "magnifyingglass")
             }
         } else {
-            let selection = entries.first { $0.id == history.selectedID }?.id ?? entries.first?.id
-            ScrollViewReader { reader in
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(entries) { entry in
-                            ClipboardHistoryRow(entry: entry, selected: selection == entry.id,
-                                                copy: { history.copy(entry) },
-                                                pin: history.onPin == nil ? nil : { history.pin(entry) },
-                                                add: history.onAddToBasket == nil ? nil : { history.addToBasket(entry) },
-                                                remove: { history.remove(entry) })
-                                .id(entry.id)
-                        }
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(entries) { entry in
+                        ClipboardHistoryRow(entry: entry,
+                                            copy: { history.copy(entry) },
+                                            paste: { history.copy(entry, paste: true) },
+                                            pin: history.onPin == nil ? nil : { history.pin(entry) },
+                                            add: history.onAddToBasket == nil ? nil : { history.addToBasket(entry) },
+                                            remove: { history.remove(entry) })
                     }
-                }
-                .onChange(of: selection) { _, id in
-                    if let id { reader.scrollTo(id) }
                 }
             }
             .privacySensitive()
-            HStack {
-                Text("↑↓ 选择   ↩ 复制")
-                Spacer()
-                Text("退出时清空列表，保留已有存档")
-            }
-            .font(.callout).foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
+            Text("点按记录可复制。点「粘贴」可插入原输入框。")
+                .font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6)
+        }
+    }
+}
+
+struct ClipboardPauseMenu: View {
+    @ObservedObject var privacy: PrivacyControls
+
+    var body: some View {
+        if let until = privacy.pausedUntil {
+            Button("已暂停 · 恢复", action: privacy.resume)
+                .buttonStyle(.borderless)
+                .help("记录已暂停，将于 \(until.formatted(date: .omitted, time: .shortened)) 自动恢复")
+        } else {
+            Menu("暂停记录") {
+                ForEach([5, 15, 60], id: \.self) { minutes in
+                    Button("\(minutes) 分钟") { privacy.pause(minutes: minutes) }
+                }
+            }.menuStyle(.borderlessButton).fixedSize()
         }
     }
 }
 
 private struct ClipboardHistoryRow: View {
     let entry: ClipboardHistory.Entry
-    let selected: Bool
     let copy: () -> Void
+    let paste: () -> Void
     let pin: (() -> Void)?
     let add: (() -> Void)?
     let remove: () -> Void
@@ -164,6 +176,15 @@ private struct ClipboardHistoryRow: View {
                 .contentShape(Rectangle())
             }
             .accessibilityHint("复制到剪贴板并关闭")
+            Button(action: paste) {
+                Text("粘贴")
+                    .font(.callout)
+                    .frame(minWidth: 36, minHeight: 32)
+                    .contentShape(Rectangle())
+            }
+            .foregroundStyle(.tint)
+            .accessibilityHint("粘贴到打开面板时的输入框")
+            .help("粘贴到原输入框")
             if case .image = entry.content, let pin {
                 Button(action: pin) {
                     Image(systemName: "pin")
@@ -182,7 +203,7 @@ private struct ClipboardHistoryRow: View {
                 }
                 .foregroundStyle(.secondary)
                 .accessibilityLabel("添加至中转站")
-                .help("添加至中转站。图片和文本会生成临时文件。")
+                .help("添加至中转站。文字可直接复制正文，图片可作为文件使用。")
             }
             Button(action: remove) {
                 Image(systemName: "minus.circle")
@@ -197,12 +218,10 @@ private struct ClipboardHistoryRow: View {
         .padding(.horizontal, 6)
         .background {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(hovering ? 0.07 : 0))
+                .fill(Color.primary.opacity(hovering ? 0.07 : 0))
         }
         .onHover { hovering = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: hovering)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: selected)
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     private var title: String {

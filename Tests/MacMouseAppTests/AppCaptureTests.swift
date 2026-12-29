@@ -22,6 +22,30 @@ final class AppCaptureTests: XCTestCase {
     }
 
     @MainActor
+    func testGestureReleasePreferenceRespectsPrivateEditingAndSurvivesSwitchingBack() async throws {
+        try withPreview { state, _ in
+            let capture = state.eventTapController.regionCapture
+            for behavior in [CaptureArchive.AfterCapture.offer, .pin, .review, .offer] {
+                state.archive.behavior = behavior
+                for immediate in [true, false] {
+                    let mode = capture.gestureMode(immediate: immediate)
+                    XCTAssertTrue(mode.isGesture)
+                    XCTAssertEqual(mode.capturesOnRelease, immediate && behavior != .review)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testNonGestureToolsDoNotGainSnappingOrRecordingOffers() {
+        for mode in [RegionCapture.Mode.copy, .record, .ocr, .translate, .fallbackTranslation] {
+            XCTAssertFalse(mode.isGesture)
+            XCTAssertEqual(mode.capturesOnRelease, mode == .copy)
+            XCTAssertNil(mode.recordingOffer(at: CGPoint(x: 280, y: 130)))
+        }
+    }
+
+    @MainActor
     func testRecordingEndUpdatesIndicatorsBeforeStatusThenRunsCompletionOnce() async throws {
         try withPreview { state, _ in
             let tap = state.eventTapController

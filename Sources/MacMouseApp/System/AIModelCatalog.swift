@@ -77,17 +77,45 @@ struct AIModelCatalog: Equatable, Sendable {
         return levels.isEmpty ? AIPoint.efforts(for: service) : levels
     }
 
+    /// The CLI's full list of valid strings is not evidence of model support.
+    private func quickEffort(for model: String) -> String? {
+        guard let choice = choices["codex"]?.first(where: { $0.id == model }) else { return nil }
+        return ["none", "minimal", "low"].first(where: choice.efforts.contains)
+    }
+
+    var fastCodex: (model: String, effort: String)? {
+        firstLowEffortModel(["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.6-luna"])
+    }
+
+    var capableCodex: (model: String, effort: String)? {
+        firstLowEffortModel(["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"])
+    }
+
+    private func firstLowEffortModel(_ models: [String]) -> (model: String, effort: String)? {
+        for model in models {
+            if let effort = quickEffort(for: model) { return (model, effort) }
+        }
+        return nil
+    }
+
     func configured(_ point: AIPoint, settings: AISettings, for skill: AISkill? = nil) -> AIPoint {
         var result = point
+        if point.id == "codex", settings.codexSpeedPreferred == true, let fastCodex {
+            let selected = skill?.prefersCapableCodex == true ? (capableCodex ?? fastCodex) : fastCodex
+            result.model = selected.model
+            result.effort = selected.effort
+            return result
+        }
         result.model = settings.models[point.id] ?? (point.id == "codex" ? codexModel : "")
         let organizing = point.id == "codex" && skill?.id == AISkill.organizeSelection.id && skill?.serviceID == "codex"
-        // Honor both app and CLI choices. Without a preference use a model
-        // advertised by the local CLI, never a developer-specific model ID.
-        if organizing, result.model.isEmpty,
-           let light = choices[point.id]?.first(where: { $0.efforts.contains("low") }) {
-            result.model = light.id
+        // The legacy organizer keeps the user's pinned model and its own fallback.
+        if organizing, settings.models[point.id]?.isEmpty != false,
+           quickEffort(for: "gpt-6-luna") != nil {
+            result.model = "gpt-6-luna"
         }
-        if organizing, levels(service: point.id, model: result.model).contains("low") {
+        if organizing, let effort = quickEffort(for: result.model) {
+            result.effort = effort
+        } else if organizing, levels(service: point.id, model: result.model).contains("low") {
             result.effort = "low"
         } else if let effort = settings.efforts?[point.id] {
             result.effort = effort

@@ -25,6 +25,26 @@ final class ClipboardHistoryIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testReplacingTextPreservesTheLastEditableScreenshotAndItsHistory() async throws {
+        let board = NSPasteboard.withUniqueName()
+        let history = ClipboardHistory(pasteboard: board)
+        defer { history.shutdown(); board.releaseGlobally() }
+        history.setEnabled(true)
+        let id = UUID(), source = try png(width: 22), edited = try png(width: 15)
+        XCTAssertTrue(history.copyScreenshot(id: id, png: source))
+        let paste = try TemporaryTextPaste(pasteboard: board, text: "临时文字")
+        history.recordChanges()
+        paste.restore()
+        XCTAssertEqual(history.imageID(atChange: board.changeCount), id)
+        history.updateScreenshot(id: id, png: edited)
+        history.recordChanges()
+        XCTAssertEqual(history.results.count, 1)
+        XCTAssertEqual(history.results.first?.screenshotID, id)
+        XCTAssertEqual(board.data(forType: .png), edited)
+        XCTAssertEqual(board.availableType(from: [.tiff]), .tiff)
+    }
+
+    @MainActor
     func testScreenshotEditsReplaceHistoryAndBothPasteboardRepresentations() async throws {
         let board = NSPasteboard.withUniqueName()
         let history = ClipboardHistory(pasteboard: board)

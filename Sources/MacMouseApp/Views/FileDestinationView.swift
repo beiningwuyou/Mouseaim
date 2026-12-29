@@ -93,7 +93,7 @@ struct FileDestinationView: View {
                     Button("清除最近目录", action: model.clearRecent).buttonStyle(.borderless)
                 }
                 Spacer()
-                Button("取消", action: model.dismiss).keyboardShortcut(.cancelAction)
+                Button("取消", action: model.dismiss)
             }
         }
         .onAppear { searching = true }
@@ -213,9 +213,9 @@ struct FileDestinationView: View {
                 Button("重新选择", action: model.resetPreview)
             }
             Spacer()
-            Button("取消", action: model.dismiss).keyboardShortcut(.cancelAction)
+            Button("取消", action: model.dismiss)
             Button(model.undoing ? "确认撤销" : plan.operation == .copy ? "确认复制" : "确认移动", action: model.confirm)
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
         }
     }
 
@@ -271,9 +271,8 @@ struct FileDestinationView: View {
                     model.dismiss()
                 }
             }
-            Button("完成", action: model.dismiss).keyboardShortcut(.defaultAction)
+            Button("完成", action: model.dismiss).buttonStyle(.borderedProminent)
         }
-        .onExitCommand(perform: model.dismiss)
     }
 
     private var undoButton: some View {

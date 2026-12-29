@@ -79,17 +79,4 @@ final class SmoothScrollAndWheelTests: XCTestCase {
             XCTAssertEqual(slot, expected, "Vector (\(dx), \(dy)) should map to slot \(expected)")
         }
     }
-
-    func testShortcutParserRoundTrip() {
-        let parsed = ShortcutParser.parse("kbd-⌘⇧S")
-        XCTAssertNotNil(parsed)
-        XCTAssertEqual(parsed?.keyCode, 0x01)
-        XCTAssertEqual(parsed?.modifiers, [.command, .shift])
-        XCTAssertEqual(parsed?.display, "⇧⌘S")
-
-        let arrow = ShortcutParser.parse("⌃←")
-        XCTAssertEqual(arrow?.keyCode, 0x7B)
-        XCTAssertEqual(arrow?.modifiers, [.control])
-        XCTAssertNil(ShortcutParser.parse(""))
-    }
 }

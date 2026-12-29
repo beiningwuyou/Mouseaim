@@ -121,7 +121,6 @@ final class PinOverviewController: ObservableObject {
         panel.hasShadow = true
         panel.animationBehavior = .none
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-        panel.overview = self
         let view = PinOverviewHost(rootView: PinOverviewView(overview: self, layout: layout))
         view.sizingOptions = []
         view.wantsLayer = true
@@ -270,19 +269,6 @@ private final class PinOverviewHost: NSHostingView<PinOverviewView> {
 }
 
 private final class PinOverviewPanel: NSPanel {
-    weak var overview: PinOverviewController?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown {
-            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-            if (modifiers.isEmpty && event.keyCode == 53)
-                || (modifiers == .command && event.charactersIgnoringModifiers == "w") {
-                overview?.dismiss()
-                return
-            }
-        }
-        super.sendEvent(event)
-    }
 }

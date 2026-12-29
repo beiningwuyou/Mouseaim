@@ -46,6 +46,10 @@ final class CodexOrganizerTests: XCTestCase {
                 assert thread is None and p['ephemeral'] and p['isolatedDynamicTools']
                 count += 1
                 thread, model = 't' + str(count), p['model']
+                effort = p['config']['model_reasoning_effort']
+                intent = 'rewrite' if 'Rewrite text only' in p['baseInstructions'] else 'text'
+                if intent == 'text':
+                    assert 'revised text' not in p['developerInstructions'] and 'Never call tools' in p['developerInstructions']
                 if model == 'unsupported':
                     record('unsupported')
                 response = dict(model=model, modelProvider='openai', approvalPolicy='never',
@@ -53,6 +57,11 @@ final class CodexOrganizerTests: XCTestCase {
                                 sandbox=dict(type='readOnly', networkAccess=False),
                                 thread=dict(id=thread, ephemeral=True))
             elif method == 'turn/start':
+                assert p['effort'] == effort
+                if model in ('mixed', 'gpt-6-luna'):
+                    record('%s %s' % (intent, effort))
+                if model.startswith('switch-'):
+                    record('%s %s' % (model, effort))
                 record('turn %d %s' % (os.getpid(), p['threadId']))
                 assert thread == p['threadId'] and p['input'][0]['text'] == 'sample'
                 if model == 'disconnect':
@@ -98,6 +107,83 @@ final class CodexOrganizerTests: XCTestCase {
         let calls = try events(point)
         let pid = try XCTUnwrap(calls.first?.split(separator: " ").dropFirst().first)
         XCTAssertEqual(calls, ["turn \(pid) t1", "turn \(pid) t2"])
+    }
+
+    func testSwitchingPurposeReplacesEmptyThreadAndUsesRequestedEffort() async throws {
+        for level in ["none", "minimal", "low"] {
+            var point = try fixture("mixed")
+            point.effort = level
+            let runner = CodexOrganizer()
+            defer { runner.stop() }
+            runner.warm(point, purpose: .text)
+            for purpose in [CodexOrganizer.Purpose.text, .rewrite, .text] {
+                var first = ""
+                let answer = try await runner.generate("sample", using: point, purpose: purpose) { first = $0 }
+                XCTAssertEqual(answer, first + " final")
+            }
+            let log = try events(point)
+            XCTAssertEqual(log.filter { !$0.hasPrefix("turn ") }, ["text " + level, "rewrite " + level, "text " + level])
+            let calls = log.filter { $0.hasPrefix("turn ") }.map { $0.split(separator: " ") }
+            XCTAssertEqual(Set(calls.map { $0[1] }).count, 1)
+            XCTAssertEqual(Set(calls.map { $0[2] }).count, 3)
+        }
+    }
+
+    func testModelAndEffortSwitchesUseFreshThreadsOnOneProcess() async throws {
+        let runner = CodexOrganizer()
+        defer { runner.stop() }
+        var point = try fixture("switch-light")
+        runner.warm(point, purpose: .text)
+        let cases = [("switch-light", "low"), ("switch-capable", "low"),
+                     ("switch-capable", "minimal"), ("switch-light", "low")]
+        for (model, effort) in cases {
+            point.model = model
+            point.effort = effort
+            var first = ""
+            let answer = try await runner.generate("sample", using: point, purpose: .text) { first = $0 }
+            XCTAssertEqual(answer, first + " final")
+        }
+        let log = try events(point)
+        XCTAssertEqual(log.filter { !$0.hasPrefix("turn ") }, cases.map { $0.0 + " " + $0.1 })
+        let calls = log.filter { $0.hasPrefix("turn ") }.map { $0.split(separator: " ") }
+        XCTAssertEqual(Set(calls.map { $0[1] }).count, 1)
+        XCTAssertEqual(Set(calls.map { $0[2] }).count, cases.count)
+    }
+
+    func testSpeedModeStreamsPlainPanelAndSkillsWithoutChangingOriginalPreferences() async throws {
+        var point = try fixture("gpt-6-luna")
+        let dir = URL(fileURLWithPath: point.path).deletingLastPathComponent()
+        let catalog = AIModelCatalog(choices: ["codex": [.init(id: point.model, efforts: ["low"])]])
+        let ai = AIWorkspace(directory: dir, live: false, catalog: catalog)
+        defer { ai.shutdown() }
+        XCTAssertTrue(ai.update {
+            $0.models["codex"] = "manual"
+            $0.setEffort("high", for: "codex")
+            $0.codexSpeedPreferred = true
+        })
+        let saved = AIWorkspace(directory: dir, live: false, catalog: catalog)
+        XCTAssertEqual(saved.settings.codexSpeedPreferred, true)
+        point = catalog.configured(point, settings: saved.settings)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("unchanged", forType: .string)
+        var skill = AISkill.defaults[1]
+        skill.instruction = "{{input}}"
+        for task in [nil, Optional(skill)] {
+            let session = AISession(bridge: AITextBridge(pasteboard: board))
+            session.editInput("sample")
+            session.prepare(task, in: ai, preserveInput: true)
+            session.run(using: point)
+            let deadline = ContinuousClock.now + .seconds(3)
+            while session.running && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(session.result.hasSuffix(" final"), session.feedback ?? "missing response")
+            XCTAssertEqual(board.string(forType: .string), "unchanged")
+        }
+        XCTAssertEqual(try events(point).filter { $0 == "text low" }.count, 2)
+        XCTAssertTrue(ai.update { $0.codexSpeedPreferred = nil })
+        let restored = catalog.configured(point, settings: ai.settings)
+        XCTAssertEqual(restored.model, "manual")
+        XCTAssertEqual(restored.effort, "high")
     }
 
     func testNeverResubmitsAfterSendingSelectionEvenIfNoReplyArrives() async throws {

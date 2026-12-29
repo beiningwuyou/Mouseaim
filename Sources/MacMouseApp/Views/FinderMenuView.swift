@@ -86,7 +86,6 @@ struct FinderMenuView: View {
                 actionIDs: availableIDs,
                 currentActionID: "",
                 customActions: customActions,
-                allowShortcutRecording: false,
                 onSelect: add
             )
         }
@@ -563,7 +562,7 @@ struct FinderMenuView: View {
             return
         }
         // Sample demo mode (non-destructive)
-        let demoBase = "/Mouseaim-Demo/Desktop/项目素材/"
+        let demoBase = "/Users/demo/Desktop/项目素材/"
         let files = appState.selectedScene == .many
             ? appState.sampleFiles
             : (appState.selectedScene == .file ? Array(appState.sampleFiles.prefix(1)) : ["项目素材"])
@@ -713,7 +712,7 @@ private struct MenuEntryEditSheet: View {
                     dismiss()
                 }
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
                 Button("完成") {
                     var updated = entry
                     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -722,7 +721,7 @@ private struct MenuEntryEditSheet: View {
                     onSave(updated)
                     dismiss()
                 }
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(22)

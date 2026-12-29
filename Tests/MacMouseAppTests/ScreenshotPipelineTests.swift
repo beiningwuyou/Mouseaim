@@ -44,11 +44,11 @@ private final class CaptureFixture {
         return try FileManager.default.contentsOfDirectory(at: archive.directory(folder), includingPropertiesForKeys: nil)
     }
 
-    func png() throws -> Data {
+    func png(gray: CGFloat = 1) throws -> Data {
         let g = try XCTUnwrap(CGContext(data: nil, width: 144, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
                                         space: CGColorSpaceCreateDeviceRGB(),
                                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        g.setFillColor(gray: 1, alpha: 1)
+        g.setFillColor(gray: gray, alpha: 1)
         g.fill(CGRect(x: 0, y: 0, width: 144, height: 80))
         return try RegionCapture.encodePNG(XCTUnwrap(g.makeImage()))
     }
@@ -90,9 +90,53 @@ private final class RecordingTiles: NSView {
 
 final class ScreenshotPipelineTests: XCTestCase {
     @MainActor
-    private func onlyBasketFile(_ basket: FileBasketController) async throws -> URL {
+    func testImmediateAndConfirmedGesturesOfferPinBasketAndRecordTheSameArea() throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Region recording requires macOS 15") }
+        let f = try CaptureFixture()
+        defer { f.end() }
+        let capture = RegionCapture(pasteboard: f.board)
+        let area = CGRect(x: 20, y: 20, width: 144, height: 80)
+        let end = CGPoint(x: area.maxX, y: area.maxY)
+        let png = try f.png()
+        var recorded: [CGRect] = []
+        var collected: [UUID] = []
+        capture.onRecord = { recorded.append($0) }
+        capture.onAddToBasket = { data, id in
+            XCTAssertEqual(data, png)
+            if let id { collected.append(id) }
+        }
+        for immediate in [true, false] {
+            let mode = capture.gestureMode(immediate: immediate)
+            let point = mode.recordingOffer(at: end)
+            XCTAssertEqual(point, end)
+            let delivery = f.pins.receive(png: png, at: .zero, stamp: f.board.changeCount)
+            XCTAssertTrue(delivery.copied)
+            let image = try XCTUnwrap(delivery.image)
+            let id = try XCTUnwrap(image.id)
+            try XCTUnwrap(capture.basketAction(for: image))()
+            XCTAssertEqual(collected.last, id)
+            try XCTUnwrap(delivery.pin)()
+            XCTAssertNotNil(f.pins.editor(for: id))
+            try XCTUnwrap(capture.recordingAction(for: area, at: point))()
+            XCTAssertEqual(recorded.last, area)
+        }
+        XCTAssertEqual(recorded.count, 2)
+        XCTAssertEqual(collected.count, 2)
+        XCTAssertNil(capture.recordingAction(for: area, at: nil))
+        XCTAssertNil(capture.recordingAction(for: CGRect(x: 0, y: 0, width: 15, height: 80), at: end))
+        capture.isRecording = true
+        XCTAssertNil(capture.recordingAction(for: area, at: end))
+    }
+
+    @MainActor
+    private func waitForBasketWrites(_ basket: FileBasketController) async throws {
         for _ in 0..<200 where basket.collecting { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(basket.collecting)
+    }
+
+    @MainActor
+    private func onlyBasketFile(_ basket: FileBasketController) async throws -> URL {
+        try await waitForBasketWrites(basket)
         XCTAssertEqual(basket.contents.items.count, 1)
         return try XCTUnwrap(basket.contents.urls.first)
     }
@@ -218,6 +262,271 @@ final class ScreenshotPipelineTests: XCTestCase {
     }
 
     @MainActor
+    func testCollectThreeShotsAfterOffersCloseKeepsLatestEditsAndDoesNotNeedHistory() async throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        let capture = RegionCapture(pasteboard: f.board)
+        defer { basket.shutdown(); f.end() }
+        f.history.setEnabled(false)
+        AppState.connectBasketSources(basket, pins: f.pins, history: f.history, capture: capture, enabled: true)
+        let raw = try f.png()
+        let first = f.pins.receive(png: raw, at: .zero, stamp: f.board.changeCount)
+        XCTAssertEqual(first.batch?.count, 1)
+        let second = f.pins.receive(png: raw, at: .zero, stamp: f.board.changeCount)
+        second.pin?()
+        let id = try XCTUnwrap(second.image?.id)
+        let third = f.pins.receive(png: raw, at: .zero, stamp: f.board.changeCount)
+        XCTAssertNil(first.image?.png)
+        XCTAssertNil(second.image?.png)
+        XCTAssertTrue(f.history.results.isEmpty)
+        let group = try XCTUnwrap(third.batch)
+        XCTAssertEqual(group.count, 3)
+        XCTAssertEqual(basket.recentScreenshots?.count, 3)
+        XCTAssertTrue(basket.contents.items.isEmpty)
+        let editor = try XCTUnwrap(f.pins.editor(for: id))
+        XCTAssertTrue(editor.apply(.mask, from: .zero, to: .init(x: 66, y: 50)))
+        let redacted = try RegionCapture.encodePNG(editor.image)
+        XCTAssertNotEqual(raw, redacted)
+        f.pins.close(id)
+        f.board.clearContents()
+        XCTAssertTrue(f.board.setString("后复制的文字", forType: .string))
+        let stamp = f.board.changeCount
+        group.add()
+        basket.recentScreenshots?.add()
+        for _ in 0..<200 where basket.collecting { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(basket.collecting)
+        XCTAssertNil(basket.recentScreenshots)
+        XCTAssertEqual(try basket.contents.urls.map { try Data(contentsOf: $0) }, [raw, redacted, raw])
+        XCTAssertEqual(f.board.changeCount, stamp)
+        XCTAssertEqual(try f.files(.pictures).count, 3)
+        basket.copyAll()
+        XCTAssertEqual(ClipboardHistory.readContent(from: f.board), .files(basket.contents.urls))
+        basket.clear()
+        group.add()
+        XCTAssertFalse(basket.collecting)
+        XCTAssertTrue(basket.contents.items.isEmpty)
+    }
+
+    @MainActor
+    func testPickThreeOfFiveInCaptureOrderThenCollectTheRestWithoutChangingFileSelection() async throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        defer { basket.shutdown(); f.end() }
+        f.pins.recentScreenshots.connect(to: basket)
+        let existing = f.root.appendingPathComponent("existing.txt")
+        try Data("已选文件".utf8).write(to: existing)
+        basket.add([existing])
+        let file = try XCTUnwrap(basket.contents.items.first)
+        basket.toggleSelection(file)
+        let images = try (1...5).map { try f.png(gray: CGFloat($0) / 5) }
+        let ids = try images.map { png in
+            try XCTUnwrap(f.pins.receive(png: png, at: .zero, stamp: f.board.changeCount).image?.id)
+        }
+        f.board.clearContents()
+        XCTAssertTrue(f.board.setString("保留这段文字", forType: .string))
+        let stamp = f.board.changeCount
+
+        basket.showRecentScreenshots()
+        XCTAssertEqual(basket.screenshotPicker?.selection, [])
+        for index in [4, 0, 2] { basket.toggleScreenshot(ids[index]) }
+        XCTAssertEqual(basket.screenshotPicker?.selection, [ids[0], ids[2], ids[4]])
+        XCTAssertEqual(basket.selection, [file.id])
+        basket.addSelectedScreenshots()
+        try await waitForBasketWrites(basket)
+        XCTAssertNil(basket.screenshotPicker)
+        XCTAssertEqual(basket.recentScreenshots?.items.map(\.id), [ids[1], ids[3]])
+        XCTAssertEqual(try basket.contents.urls.dropFirst().map { try Data(contentsOf: $0) },
+                       [images[0], images[2], images[4]])
+
+        basket.showRecentScreenshots()
+        XCTAssertEqual(basket.screenshotPicker?.selection, [])
+        basket.selectAllScreenshots()
+        XCTAssertEqual(basket.screenshotPicker?.selection, [ids[1], ids[3]])
+        basket.addSelectedScreenshots()
+        try await waitForBasketWrites(basket)
+        XCTAssertNil(basket.recentScreenshots)
+        XCTAssertEqual(try basket.contents.urls.dropFirst().map { try Data(contentsOf: $0) },
+                       [images[0], images[2], images[4], images[1], images[3]])
+        XCTAssertEqual(basket.selection, [file.id])
+        XCTAssertEqual(f.board.changeCount, stamp)
+        XCTAssertEqual(f.board.string(forType: .string), "保留这段文字")
+    }
+
+    @MainActor
+    func testScreenshotPickerDoesNotExpandAnExistingSelectionWhenAnotherShotArrives() async throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        defer { basket.shutdown(); f.end() }
+        f.pins.recentScreenshots.connect(to: basket)
+        let first = try f.shoot(f.png())
+        let second = try f.shoot(f.png(gray: 0.5))
+        let original = try XCTUnwrap(basket.recentScreenshots)
+        basket.showRecentScreenshots()
+        basket.selectAllScreenshots()
+        let later = try f.shoot(f.png(gray: 0.25))
+        XCTAssertFalse(original.addSelected([first, later]))
+        XCTAssertFalse(basket.collecting)
+        XCTAssertEqual(basket.screenshotPicker?.selection, [first, second])
+        basket.addSelectedScreenshots()
+        try await waitForBasketWrites(basket)
+        XCTAssertEqual(basket.contents.items.count, 2)
+        XCTAssertTrue(basket.hasCollectedImage(first))
+        XCTAssertTrue(basket.hasCollectedImage(second))
+        XCTAssertFalse(basket.hasCollectedImage(later))
+        XCTAssertEqual(basket.recentScreenshots?.items.map(\.id), [later])
+    }
+
+    @MainActor
+    func testEmptySelectionPreviewCancelHideAndInvalidationNeverCollectShots() throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        defer { basket.shutdown(); f.end() }
+        f.pins.recentScreenshots.connect(to: basket)
+        let id = try f.shoot(f.png())
+        let group = try XCTUnwrap(basket.recentScreenshots)
+        basket.showRecentScreenshots()
+        basket.previewScreenshot(id)
+        XCTAssertEqual(basket.screenshotPicker?.previewID, id)
+        XCTAssertEqual(basket.screenshotPicker?.selection, [])
+        basket.previewScreenshot(nil)
+        XCTAssertNil(basket.screenshotPicker?.previewID)
+        basket.addSelectedScreenshots()
+        XCTAssertFalse(group.addSelected([]))
+        XCTAssertFalse(basket.collecting)
+
+        basket.showRecentScreenshots()
+        basket.toggleScreenshot(id)
+        basket.cancelScreenshotPicker()
+        XCTAssertNil(basket.screenshotPicker)
+        basket.showRecentScreenshots()
+        XCTAssertEqual(basket.screenshotPicker?.selection, [])
+        basket.toggleScreenshot(id)
+        basket.hide()
+        XCTAssertNil(basket.screenshotPicker)
+        XCTAssertEqual(basket.recentScreenshots?.count, 1)
+
+        basket.showRecentScreenshots()
+        basket.toggleScreenshot(id)
+        basket.previewScreenshot(id)
+        group.dismiss()
+        XCTAssertNil(basket.screenshotPicker)
+        XCTAssertFalse(group.addSelected([id]))
+        XCTAssertFalse(basket.collecting)
+        XCTAssertTrue(basket.contents.items.isEmpty)
+        XCTAssertEqual(try f.files(.pictures).count, 1)
+    }
+
+    @MainActor
+    func testRedactingAPickedScreenshotInvalidatesOldThumbnailAndCollectsEditedPixels() async throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        defer { basket.shutdown(); f.end() }
+        f.pins.recentScreenshots.connect(to: basket)
+        let raw = try f.png(), id = try f.shoot(raw)
+        let before = try XCTUnwrap(basket.recentScreenshots)
+        let original = try XCTUnwrap(before.items.first)
+        basket.showRecentScreenshots()
+        basket.toggleScreenshot(id)
+        let preview = await before.thumbnail(original, 320)
+        XCTAssertNotNil(preview)
+        let editor = try XCTUnwrap(f.pins.editor(for: id))
+        XCTAssertTrue(editor.apply(.mask, from: .zero, to: .init(x: 72, y: 52)))
+        let redacted = try RegionCapture.encodePNG(editor.image)
+        let after = try XCTUnwrap(basket.recentScreenshots)
+        let revised = try XCTUnwrap(after.items.first)
+        XCTAssertEqual(revised.id, id)
+        XCTAssertNotEqual(revised.revision, original.revision)
+        let stale = await before.thumbnail(original, 320)
+        let updated = await after.thumbnail(revised, 320)
+        XCTAssertNil(stale)
+        XCTAssertNotNil(updated)
+        XCTAssertNotEqual(raw, redacted)
+        basket.addSelectedScreenshots()
+        let file = try await onlyBasketFile(basket)
+        XCTAssertEqual(try Data(contentsOf: file), redacted)
+        let removed = await after.thumbnail(revised, 320)
+        XCTAssertNil(removed)
+    }
+
+    @MainActor
+    func testSingleShotAndIgnoredBatchDoNotResurfaceAfterReconnect() async throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        let capture = RegionCapture(pasteboard: f.board)
+        defer { basket.shutdown(); f.end() }
+        func connect(_ enabled: Bool) {
+            AppState.connectBasketSources(basket, pins: f.pins, history: f.history, capture: capture, enabled: enabled)
+        }
+        let raw = try f.png()
+        connect(false)
+        XCTAssertNil(f.pins.receive(png: raw, at: .zero, stamp: f.board.changeCount).batch)
+        connect(true)
+        let first = f.pins.receive(png: raw, at: .zero, stamp: f.board.changeCount)
+        connect(true)
+        let last = f.pins.receive(png: raw, at: .zero, stamp: f.board.changeCount)
+        XCTAssertEqual(last.batch?.count, 2)
+        first.batch?.dismiss()
+        first.batch?.add()
+        XCTAssertEqual(basket.recentScreenshots?.count, 2)
+        XCTAssertFalse(basket.collecting)
+        try XCTUnwrap(capture.basketAction(for: XCTUnwrap(last.image)))()
+        _ = try await onlyBasketFile(basket)
+        XCTAssertTrue(basket.hasCollectedImage(try XCTUnwrap(last.image?.id)))
+        XCTAssertEqual(basket.recentScreenshots?.count, 1)
+        basket.recentScreenshots?.dismiss()
+        XCTAssertNil(basket.recentScreenshots)
+        let pending = f.pins.receive(png: raw, at: .zero, stamp: f.board.changeCount)
+        XCTAssertEqual(pending.batch?.count, 1)
+        connect(false)
+        connect(true)
+        pending.batch?.add()
+        XCTAssertNil(basket.recentScreenshots)
+        XCTAssertFalse(basket.collecting)
+        XCTAssertEqual(basket.contents.items.count, 1)
+    }
+
+    @MainActor
+    func testRecentShotsAreBoundedExpireAndRetryOnlyFailedWrites() async throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        defer { basket.shutdown(); f.end() }
+        let raw = try f.png()
+        var editing = true
+        let shots = ScreenshotBatch(countLimit: 3, byteLimit: raw.count * 2) { _ in !editing }
+        shots.connect(to: basket)
+        for _ in 0..<4 { shots.append(UUID(), png: Data([1])) }
+        XCTAssertEqual(basket.recentScreenshots?.count, 3)
+        shots.append(UUID(), png: raw)
+        shots.append(UUID(), png: raw)
+        XCTAssertEqual(basket.recentScreenshots?.count, 2)
+        let failed = UUID()
+        shots.append(failed, png: Data([1]))
+        basket.recentScreenshots?.add()
+        XCTAssertFalse(basket.collecting)
+        editing = false
+        basket.recentScreenshots?.add()
+        _ = try await onlyBasketFile(basket)
+        XCTAssertEqual(basket.recentScreenshots?.count, 1)
+        shots.revise(failed, png: raw)
+        basket.recentScreenshots?.add()
+        for _ in 0..<200 where basket.collecting { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(basket.contents.items.count, 2)
+        XCTAssertNil(basket.recentScreenshots)
+        shots.connect(to: nil)
+        let brief = ScreenshotBatch(interval: .milliseconds(20)) { _ in true }
+        brief.connect(to: basket)
+        let expired = try XCTUnwrap(brief.append(UUID(), png: raw))
+        basket.showRecentScreenshots()
+        basket.selectAllScreenshots()
+        for _ in 0..<100 where basket.recentScreenshots != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(basket.recentScreenshots)
+        XCTAssertNil(basket.screenshotPicker)
+        expired.add()
+        XCTAssertFalse(basket.collecting)
+        XCTAssertEqual(basket.contents.items.count, 2)
+    }
+
+    @MainActor
     private func recordingWindow() async throws -> (NSWindow, CaptureWindow) {
         guard ProcessInfo.processInfo.environment["MACMOUSE_TEST_WINDOW_CAPTURE"] == "1",
               #available(macOS 15, *), CGPreflightScreenCaptureAccess(),
@@ -246,6 +555,9 @@ final class ScreenshotPipelineTests: XCTestCase {
         defer { f.end() }
         let area = fixture.frame
         let capture = RegionCapture(pasteboard: f.board)
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        defer { basket.shutdown() }
+        AppState.connectBasketSources(basket, pins: f.pins, history: f.history, capture: capture, enabled: true)
         capture.onScreenshot = f.pins.receive
         f.archive.behavior = .pin
         let ok = await capture.copyRegion(area, window: fixture, showSuccess: false)
@@ -258,9 +570,11 @@ final class ScreenshotPipelineTests: XCTestCase {
         let recorder = RegionRecorder(includingWindow: fixture.id, pasteboard: f.board)
         recorder.resolveDirectory = f.archive.recordingDirectory
         let start = CGRect(origin: area.origin, size: CGSize(width: 96, height: 96))
+        var addRecording: (() -> Void)?
         recorder.onSaved = { url, final, copied in
             XCTAssertEqual(final, start.offsetBy(dx: 192, dy: 96))
             f.history.recordRecording(url, copied: copied)
+            addRecording = capture.recordingBasketAction(for: url)
             return true
         }
         recorder.onFeedback = { XCTFail($0) }
@@ -313,6 +627,24 @@ final class ScreenshotPipelineTests: XCTestCase {
         XCTAssertEqual(try f.files(.movies).map { $0.resolvingSymlinksInPath().path }, [movie.resolvingSymlinksInPath().path])
         XCTAssertEqual(f.history.results.first?.content, .files([movie]))
         XCTAssertEqual(ClipboardHistory.readContent(from: f.board), .files([movie]))
+        XCTAssertTrue(basket.contents.items.isEmpty)
+        let stamp = f.board.changeCount
+        basket.recentScreenshots?.add()
+        try XCTUnwrap(addRecording)()
+        let added = basket.contents.items
+        XCTAssertTrue(added.isEmpty, "录屏应等待之前的截图按顺序写入")
+        for _ in 0..<200 where basket.collecting { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(basket.contents.items.count, 2)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(basket.contents.urls.first)), try Data(contentsOf: written))
+        XCTAssertEqual(basket.contents.urls.last, movie)
+        addRecording?()
+        XCTAssertEqual(basket.contents.items.count, 2)
+        XCTAssertEqual(f.board.changeCount, stamp)
+        basket.clear()
+        AppState.connectBasketSources(basket, pins: f.pins, history: f.history, capture: capture, enabled: false)
+        addRecording?()
+        XCTAssertNil(capture.recordingBasketAction(for: movie))
+        XCTAssertTrue(basket.contents.items.isEmpty)
         let length = try await AVURLAsset(url: movie).load(.duration).seconds
         XCTAssertGreaterThan(length, 1.6)
         XCTAssertLessThan(length, 3.75)
@@ -460,6 +792,11 @@ final class ScreenshotPipelineTests: XCTestCase {
         XCTAssertTrue(try f.files(.pictures).isEmpty)
         editor.edit()
         editor.perform(.done)
+        XCTAssertTrue(editor.isDraft)
+        XCTAssertTrue(editor.isSaving)
+        await f.pins.waitForDraftSaves()
+        XCTAssertFalse(editor.isDraft)
+        XCTAssertFalse(editor.isEditing)
         let archived = try XCTUnwrap(f.files(.pictures).first)
         XCTAssertNotEqual(f.board.data(forType: .png), png)
         XCTAssertEqual(try Data(contentsOf: archived), f.board.data(forType: .png))
@@ -470,6 +807,81 @@ final class ScreenshotPipelineTests: XCTestCase {
         let latest = try XCTUnwrap(f.pins.export([id])?.first)
         f.archive.flush()
         XCTAssertEqual(try Data(contentsOf: latest), try Data(contentsOf: archived))
+    }
+
+    @MainActor
+    func testFailedDraftSaveKeepsPrivatePixelsAndRetryRespectsNewCopy() async throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        defer { basket.shutdown(); f.end() }
+        f.pins.recentScreenshots.connect(to: basket)
+        var offer: ScreenshotPins.OfferedImage?
+        f.pins.onReviewedScreenshot = { image, copied, group in
+            XCTAssertFalse(copied)
+            XCTAssertEqual(group?.count, 1)
+            offer = image
+            return true
+        }
+        let png = try f.png(), id = UUID()
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
+        f.pins.pin(try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil)), id: id, at: .zero, draft: true, png: png)
+        let editor = try XCTUnwrap(f.pins.editor(for: id))
+        let folder = f.archive.directory(.pictures)
+        try FileManager.default.removeItem(at: folder)
+        try Data([1]).write(to: folder)
+        let stamp = f.board.changeCount
+        editor.edit()
+        editor.perform(.done)
+        XCTAssertFalse(editor.apply(.mask, from: .zero, to: CGPoint(x: 40, y: 40)))
+        await f.pins.waitForDraftSaves()
+        XCTAssertTrue(editor.isDraft && editor.isEditing)
+        XCTAssertFalse(editor.isSaving)
+        XCTAssertNil(offer)
+        XCTAssertNil(basket.recentScreenshots)
+        XCTAssertNil(f.pins.export([id]))
+        XCTAssertEqual(f.board.changeCount, stamp)
+        XCTAssertTrue(f.history.results.isEmpty)
+        try FileManager.default.removeItem(at: folder)
+        XCTAssertTrue(editor.apply(.mask, from: .zero, to: CGPoint(x: 50, y: 60)))
+        editor.perform(.done)
+        f.board.clearContents()
+        XCTAssertTrue(f.board.setString("new copy", forType: .string))
+        await f.pins.waitForDraftSaves()
+        XCTAssertFalse(editor.isDraft)
+        XCTAssertEqual(try f.files(.pictures).count, 1)
+        XCTAssertNotNil(offer)
+        XCTAssertNotEqual(offer?.png, png)
+        try XCTUnwrap(basket.recentScreenshots).add()
+        let file = try await onlyBasketFile(basket)
+        XCTAssertEqual(try Data(contentsOf: file), offer?.png)
+        XCTAssertEqual(f.board.string(forType: .string), "new copy")
+    }
+
+    @MainActor
+    func testQuitArchivesOnlyConfirmedDraftsAndNeverCopiesThem() async throws {
+        let f = try CaptureFixture()
+        let basket = FileBasketController(pasteboard: f.board, showWindows: false)
+        defer { basket.shutdown(); f.end() }
+        f.pins.recentScreenshots.connect(to: basket)
+        let png = try f.png()
+        f.archive.behavior = .review
+        let stamp = f.board.changeCount
+        for _ in 0..<2 { _ = f.pins.receive(png: png, at: .zero, stamp: stamp) }
+        let approved = f.pins.draftIDs
+        f.pins.returnToDrafts()
+        XCTAssertEqual(f.pins.overview.selection, approved)
+        XCTAssertTrue(try f.files(.pictures).isEmpty)
+        _ = f.pins.receive(png: png, at: .zero, stamp: stamp)
+        let first = await f.pins.saveDraftsForQuit(approved)
+        XCTAssertFalse(first)
+        XCTAssertEqual(try f.files(.pictures).count, 2)
+        XCTAssertEqual(f.pins.draftIDs.count, 1)
+        let second = await f.pins.saveDraftsForQuit(f.pins.draftIDs)
+        XCTAssertTrue(second)
+        XCTAssertNil(basket.recentScreenshots)
+        XCTAssertEqual(try f.files(.pictures).count, 3)
+        XCTAssertEqual(f.board.changeCount, stamp)
+        XCTAssertTrue(f.history.results.isEmpty)
     }
 
     @MainActor

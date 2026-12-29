@@ -57,7 +57,7 @@ final class FileToolsIntegrationTests: XCTestCase {
     @MainActor
     func testCustomConfirmationPreservesExternalSceneButReadsLocalSceneAtPresentation() async throws {
         try await withFinderState { state, root in
-            let action = CustomAction(id: "user-test", name: "测试", type: .shortcut, target: "⌘G")
+            let action = CustomAction(id: "user-test", name: "测试", type: .appleShortcut, target: "测试")
             state.config.customActions[action.id] = action
             state.config.menu[.space] = [FinderMenuEntry(id: action.id, enabled: false)]
             state.presentCustomMenuActionConfirm(actionID: action.id, sceneRaw: "space", targetDir: root, files: [])
@@ -77,6 +77,35 @@ final class FileToolsIntegrationTests: XCTestCase {
             await waitForPresentation()
             XCTAssertEqual(state.finderSheet?.content, .customAction(.init(
                 action: action, scene: .many, targetDirectory: root.standardizedFileURL, selectedFiles: [])))
+        }
+    }
+
+    @MainActor
+    func testRetiredKeyboardActionIsRejectedForExternalLocalAndStaleFinderRequests() async throws {
+        try await withFinderState { state, root in
+            let action = CustomAction(id: "old-action", name: "旧动作", type: .shortcut, target: "⌘G")
+            state.config.customActions[action.id] = action
+            state.config.menu[.space] = [FinderMenuEntry(id: action.id)]
+            var openedWindow = false
+            state.onRequireMainWindowForSheet = { openedWindow = true }
+            state.presentCustomMenuActionConfirm(actionID: action.id, sceneRaw: "space", targetDir: root, files: [])
+            await waitForPresentation()
+            XCTAssertNil(state.finderSheet)
+            XCTAssertFalse(state.useRealFilesMode)
+            XCTAssertNotNil(state.toastMessage)
+
+            state.toastMessage = nil
+            state.executeRealFileAction(action.id)
+            await waitForPresentation()
+            XCTAssertNil(state.finderSheet)
+            XCTAssertTrue(state.toastMessage?.contains("停用") == true)
+            XCTAssertFalse(openedWindow)
+
+            state.toastMessage = nil
+            state.executeConfirmedFinderCustomAction(.init(action: action, scene: .space, targetDirectory: root,
+                                                           selectedFiles: []))
+            XCTAssertTrue(state.toastMessage?.contains("停用") == true)
+            XCTAssertNil(state.finderSheet)
         }
     }
 
@@ -113,7 +142,7 @@ final class FileToolsIntegrationTests: XCTestCase {
         await waitForPresentation()
         XCTAssertEqual(state.finderSheet?.content, .copyContent(fileURL: file))
 
-        let action = CustomAction(id: "user-copy", name: "复制", type: .shortcut, target: "⌘C")
+        let action = CustomAction(id: "user-copy", name: "复制", type: .appleShortcut, target: "复制")
         state.config.customActions[action.id] = action
         state.presentCustomMenuActionConfirm(actionID: action.id, sceneRaw: "file", targetDir: root, files: [file])
         await waitForPresentation()

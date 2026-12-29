@@ -10,7 +10,7 @@ enum AIEngine {
         var errorDescription: String? { message }
     }
 
-    private static let textOnly = "Return only the requested final text. Never call tools, run commands, read files, or delegate."
+    static let textOnly = "Return only the requested final text. Never call tools, run commands, read files, or delegate."
     private static let launchFailed = Failure("无法启动命令行工具，请检查安装路径和版本。")
     private static let requestFailed = Failure("命令行工具执行失败，请检查终端中的登录状态、模型名称和网络连接。")
 

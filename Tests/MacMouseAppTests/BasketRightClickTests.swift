@@ -25,7 +25,8 @@ private final class BasketGestureFixture {
 
     @discardableResult
     func down(_ time: Double, screen: Bool = true, input: SecondaryClickSource = .mouse) -> [GestureEngineOutput] {
-        click.start(target, at: point, time: time, interval: interval, keyCount: keys, input: input)
+        click.start(target, at: point, time: time, interval: interval, keyCount: keys, input: input,
+                    tolerance: Double(config.preferences.rightDragThreshold))
         return engine.handleMouseDown(button: .right, at: point, nowMs: time * 1000, config: config,
                                       appContext: context, trackNativeClick: true, allowRegion: screen)
     }
@@ -175,12 +176,12 @@ final class BasketRightClickTests: XCTestCase {
     }
 
     @MainActor
-    func testScopeUsesMainBasketSwitchEvenWithLegacyBindings() async throws {
+    func testScopeRespectsBasketAndCollectionSwitchesEvenWithLegacyBindings() async throws {
         var c = MacMouseConfiguration.default
         c.preferences = try JSONDecoder().decode(MacMousePreferences.self, from: Data("{}".utf8))
         XCTAssertTrue(c.monitorsBasketClicks)
         c.preferences.doubleRightClickToCollect = false
-        XCTAssertTrue(try JSONDecoder().decode(MacMouseConfiguration.self, from: JSONEncoder().encode(c)).monitorsBasketClicks)
+        XCTAssertFalse(try JSONDecoder().decode(MacMouseConfiguration.self, from: JSONEncoder().encode(c)).monitorsBasketClicks)
         c.preferences.doubleRightClickToCollect = true
         c.preferences.fileBasketEnabled = false
         XCTAssertFalse(c.monitorsBasketClicks)
@@ -242,17 +243,114 @@ final class BasketRightClickTests: XCTestCase {
     }
 
     @MainActor
-    func testPasteOnlyBuildsTaggedCommandVAndNeverReturn() async throws {
-        let keys = try XCTUnwrap(BasketPaste.pasteEvents())
-        XCTAssertEqual(keys.map(\.type), [.keyDown, .keyUp])
-        for key in keys {
-            XCTAssertEqual(key.getIntegerValueField(.keyboardEventKeycode), 9)
-            XCTAssertEqual(key.getIntegerValueField(.eventSourceUserData), SystemActionExecutor.syntheticEventTag)
-            XCTAssertEqual(key.flags, .maskCommand)
-        }
+    func testPasteRejectsSelfAndAttachmentTargetsThatCouldImportFiles() {
         XCTAssertFalse(BasketPaste.acceptsTarget(pid: 1, bundle: "com.apple.finder"))
         XCTAssertFalse(BasketPaste.acceptsTarget(pid: 1, bundle: "com.apple.Photos"))
         XCTAssertFalse(BasketPaste.acceptsTarget(pid: getpid(), bundle: "example.chat"))
         XCTAssertTrue(BasketPaste.acceptsTarget(pid: 1, bundle: "example.chat"))
+        for browser in ["com.apple.Safari", "com.google.Chrome"] {
+            XCTAssertFalse(BasketPaste.acceptsTarget(pid: 1, bundle: browser))
+            XCTAssertTrue(BasketPaste.acceptsTarget(pid: 1, bundle: browser, plainText: true))
+        }
+        for bundle in ["com.apple.finder", "com.apple.Photos", "local.macmouse.app"] {
+            XCTAssertFalse(BasketPaste.acceptsTarget(pid: 1, bundle: bundle, plainText: true))
+        }
+    }
+}
+
+extension BasketRightClickTests {
+    @MainActor
+    func testHigherToleranceOnlyAcceptsNearbySecondClick() {
+        let f = BasketGestureFixture()
+        f.config.preferences.rightDragThreshold = 8
+        f.down(0)
+        f.up(0.03)
+        f.point.x += 7
+        f.click.moved(to: CGPoint(x: f.point.x, y: f.point.y))
+        f.down(0.16)
+        f.up(0.19)
+        XCTAssertEqual(f.collected, [f.target])
+        XCTAssertTrue(f.replayed.isEmpty)
+        f.down(1)
+        f.up(1.03)
+        f.click.moved(to: CGPoint(x: f.point.x + 9, y: f.point.y))
+        XCTAssertEqual(f.replayed, [f.point])
+    }
+
+    func testFinderDesktopFilterAvoidsWindowReadWhenScopesMatch() {
+        let finder = BasketRightClick.Source.finder
+        XCTAssertTrue(finder.allowed(in: [.finder, .desktop]) { XCTFail("unnecessary lookup"); return nil })
+        XCTAssertFalse(finder.allowed(in: [.browser]) { XCTFail("unnecessary lookup"); return nil })
+        let iconLayer = Int(CGWindowLevelForKey(.desktopIconWindow))
+        let normal = NSWindow.Level.normal.rawValue
+        XCTAssertTrue(finder.allowed(in: [.desktop]) { iconLayer })
+        XCTAssertFalse(finder.allowed(in: [.finder]) { iconLayer })
+        XCTAssertTrue(finder.allowed(in: [.finder]) { normal })
+        XCTAssertFalse(finder.allowed(in: [.desktop]) { normal })
+        XCTAssertFalse(finder.allowed(in: [.desktop]) { nil })
+        XCTAssertFalse(finder.allowed(in: [.finder]) { -1 })
+        XCTAssertFalse(BasketRightClick.Source.photos.allowed(in: [.browser]) { nil })
+        XCTAssertTrue(BasketRightClick.Source.pins([UUID()]).allowed(in: [.pins]) { nil })
+    }
+
+    func testOptionRightClickNeverMatchesCollectionAndKeepsNativeModifier() {
+        typealias Shortcut = BasketRightClick.ShortcutPress
+        XCTAssertTrue(Shortcut.modifiers.contains(.maskAlternate))
+        var preferences = MacMousePreferences()
+        for side in [BasketDragButton.off, .back, .front] {
+            preferences.collectButton = side
+            for doubleClick in [false, true] {
+                preferences.doubleRightClickToCollect = doubleClick
+                XCTAssertFalse(Shortcut.matches(.right, flags: .maskAlternate, preferences: preferences))
+                XCTAssertFalse(Shortcut.matches(.right, flags: [.maskAlternate, .maskShift], preferences: preferences))
+                XCTAssertFalse(Shortcut.matches(.right, flags: .maskCommand, preferences: preferences))
+            }
+        }
+    }
+
+    func testSideButtonCollectionRequiresShortStationaryPressWithoutModifiers() {
+        typealias Shortcut = BasketRightClick.ShortcutPress
+        var preferences = MacMousePreferences()
+        XCTAssertFalse(Shortcut.matches(.back, flags: [], preferences: preferences))
+        preferences.doubleRightClickToCollect = false
+        preferences.collectButton = .front
+        XCTAssertTrue(Shortcut.matches(.front, flags: [], preferences: preferences))
+        preferences.collectButton = .back
+        XCTAssertTrue(Shortcut.matches(.back, flags: [], preferences: preferences))
+        XCTAssertFalse(Shortcut.matches(.front, flags: [], preferences: preferences))
+        XCTAssertFalse(Shortcut.matches(.back, flags: [.maskShift], preferences: preferences))
+        XCTAssertFalse(Shortcut.matches(.back, flags: .maskAlternate, preferences: preferences))
+        let target = BasketRightClick.Target(source: .browser, pid: 200, window: 23)
+        let point = CGPoint(x: 43, y: 49)
+        var press = Shortcut(button: .back, target: target, point: point, time: 20, keyCount: 10)
+        func release(_ time: Double = 20.10, flags: CGEventFlags = [],
+                     key: UInt32 = 10, pid: pid_t = 200) -> BasketRightClick.Target? {
+            press.finish(at: point, time: time, keyCount: key, pid: pid, flags: flags, preferences: preferences)
+        }
+        XCTAssertEqual(release()?.browserPoint, point)
+        XCTAssertNil(release(20.75))
+        XCTAssertNil(release(flags: .maskAlternate))
+        XCTAssertNil(release(key: 11))
+        XCTAssertNil(release(pid: 201))
+        press.moved(to: CGPoint(x: 50, y: 49))
+        XCTAssertNil(release())
+    }
+
+    @MainActor
+    func testBasketAndDragRemainAvailableWithClickTriggersOff() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AppState(configStore: ConfigStore(baseDirectory: root), allowEventTap: false, startMonitors: false)
+        defer { state.shutdown() }
+        state.config.preferences.doubleRightClickToCollect = false
+        state.persistConfig()
+        XCTAssertTrue(state.basketAvailable)
+        XCTAssertFalse(state.config.monitorsBasketClicks)
+        XCTAssertTrue(state.config.monitorsBasketDrags)
+        state.config.preferences.collectButton = .back
+        XCTAssertTrue(state.config.monitorsBasketClicks)
+        state.config.preferences.collectionSources = []
+        XCTAssertFalse(state.config.monitorsBasketClicks)
+        XCTAssertTrue(state.basketAvailable)
     }
 }

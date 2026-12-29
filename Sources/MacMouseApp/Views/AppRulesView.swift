@@ -3,9 +3,13 @@ import MacMouseCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+private extension AppRule {
+    var context: AppExecutionContext { .init(bundleIdentifier: bundleIdentifier, appName: name) }
+}
+
 struct AppRulesView: View {
     @ObservedObject var appState: AppState
-    @State private var showingAddRule = false
+    @State private var editing: AppRule?
     @State private var removal: AppRule?
     @State private var query = ""
 
@@ -18,21 +22,54 @@ struct AppRulesView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(spacing: 12) {
             HStack(spacing: 14) {
-                ActionSearchField(text: $query, prompt: "搜索应用名称或标识符")
-                    .frame(height: 28)
-                Button("添加应用", systemImage: "plus") { showingAddRule = true }
-                    .help("为应用单独设置规则，未添加的应用沿用通用设置")
+                ActionSearchField(text: $query, prompt: "搜索应用名称或标识符").frame(height: 28)
+                Button("添加应用", systemImage: "plus") { editing = AppRule(name: "") }
             }
-            .padding(.bottom, 6)
-            GeometryReader { space in
-                if space.size.width < (appState.config.usesAppPanels ? 670 : 585) {
-                    compactRules
-                } else {
-                    table
+            if let app = appState.lastExternalApp, !app.isTerminated, let name = app.localizedName {
+                let rule = appState.config.resolveRule(bundleIdentifier: app.bundleIdentifier, appName: name)
+                let context = AppExecutionContext(bundleIdentifier: app.bundleIdentifier, appName: name)
+                HStack(spacing: 10) {
+                    AppIcon(bundleID: app.bundleIdentifier)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("最近使用 · \(name)").font(.headline).lineLimit(1)
+                        RuleSummary(appState: appState, app: context, rule: rule)
+                    }
+                    Spacer()
+                    Button(rule == nil ? "添加规则…" : "编辑规则…") {
+                        editing = rule ?? AppRule(name: name, bundleIdentifier: app.bundleIdentifier)
+                    }
                 }
+                .padding(12)
+                .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
             }
+            List(filteredRules) { rule in
+                HStack(spacing: 10) {
+                    Button { editing = rule } label: {
+                        HStack(spacing: 10) {
+                            AppIcon(bundleID: rule.bundleIdentifier)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(rule.name).fontWeight(.medium).lineLimit(1)
+                                    if let id = rule.bundleIdentifier {
+                                        Text(id).foregroundStyle(.secondary).font(.caption).lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                RuleSummary(appState: appState, app: rule.context, rule: rule)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("编辑\(rule.name)的应用规则")
+                    ruleActions(rule)
+                }
+                .padding(.vertical, 8)
+            }
+            .listStyle(.inset)
             .clipShape(.rect(cornerRadius: 12))
             .overlay {
                 if appState.config.rules.isEmpty {
@@ -42,11 +79,15 @@ struct AppRulesView: View {
                     ContentUnavailableView.search(text: query)
                 }
             }
+            Text("未指定的项目沿用通用设置。优先按应用标识符匹配，仅填写名称时需与应用名完全一致。")
+                .font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
-        .sheet(isPresented: $showingAddRule) {
-            AddAppRuleSheet(appState: appState) { query = "" }
+        .sheet(item: $editing) { rule in
+            RuleEditor(appState: appState, draft: rule) { query = "" }
         }
         .alert("移除「\(removal?.name ?? "")」的规则？", isPresented: Binding(
             get: { removal != nil }, set: { if !$0 { removal = nil } }
@@ -61,133 +102,66 @@ struct AppRulesView: View {
         }
     }
 
-    private var table: some View {
-        Table(filteredRules) {
-            TableColumn("应用") { rule in
-                application(rule)
-            }
-            .width(min: 152, ideal: 224)
-            TableColumn("鼠标手势") { rule in
-                Toggle("\(rule.name)的鼠标手势", isOn: binding(rule, \.gestureEnabled))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-            }
-            .width(66)
-            TableColumn("滚动增强") { rule in
-                Toggle("\(rule.name)的滚动增强", isOn: binding(rule, \.scrollEnabled))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-            }
-            .width(66)
-            TableColumn(appState.config.usesAppPanels ? "快捷面板" : "共用面板") { rule in
-                panelActions(rule)
-            }
-            .width(appState.config.usesAppPanels ? 168 : 86)
-            TableColumn("操作") { rule in
-                removeButton(rule)
-            }
-            .width(46)
-        }
-        .tableStyle(.inset)
-        .alternatingRowBackgrounds(.disabled)
-    }
-
-    // Preserve the native picker, toggles and trial command when a second
-    // row is cheaper than a horizontally scrolling table of five columns.
-    private var compactRules: some View {
-        List(filteredRules) { rule in
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    application(rule)
-                    Spacer(minLength: 4)
-                    panelActions(rule).fixedSize()
-                    removeButton(rule)
-                }
-                HStack(spacing: 26) {
-                    Toggle("鼠标手势", isOn: binding(rule, \.gestureEnabled))
-                        .accessibilityLabel("\(rule.name)的鼠标手势")
-                    Toggle("滚动增强", isOn: binding(rule, \.scrollEnabled))
-                        .accessibilityLabel("\(rule.name)的滚动增强")
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .padding(.leading, 42)
-                .padding(.bottom, 10)
-            }
-        }
-        .listStyle(.inset)
-    }
-
-    private func application(_ rule: AppRule) -> some View {
-        HStack(spacing: 10) {
-            AppIcon(bundleID: rule.bundleIdentifier)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(rule.name).lineLimit(1)
-                if let identifier = rule.bundleIdentifier, !identifier.isEmpty,
-                   (!query.isEmpty && !rule.name.localizedCaseInsensitiveContains(query))
-                    || appState.config.rules.contains(where: { $0.id != rule.id && $0.name == rule.name }) {
-                    Text(identifier)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-        }
-        .frame(minHeight: 46)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(rule.name)
-        .accessibilityValue(rule.bundleIdentifier ?? "")
-        .help(rule.bundleIdentifier.map { "\(rule.name) · \($0)" } ?? rule.name)
-    }
-
-    private func panelActions(_ rule: AppRule) -> some View {
-        HStack(spacing: 6) {
-            if appState.config.usesAppPanels {
-                Picker("\(rule.name)的快捷面板", selection: binding(rule, \.profile)) {
-                    ForEach(PanelContext.allCases) { Text($0.title).tag($0) }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 126, alignment: .leading)
-            }
-            Button {
-                appState.presentedLiveRadialContext = rule.profile
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "play.circle")
-                    if !appState.config.usesAppPanels { Text("试用") }
-                }
-                .frame(minWidth: 28, minHeight: 28)
-                .contentShape(Rectangle())
+    private func ruleActions(_ rule: AppRule) -> some View {
+        let context = appState.config.resolvedRule(for: rule.context, override: rule).profile
+        return HStack(spacing: 12) {
+            Button("编辑") { editing = rule }
+            Button { appState.presentedLiveRadialContext = context } label: {
+                Image(systemName: "play.circle").frame(width: 24, height: 26)
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(appState.config.usesAppPanels ? "试用\(rule.name)的快捷面板" : "试用\(rule.name)的共用面板")
-            .help(appState.config.usesAppPanels ? "试用面板，不会执行实际动作" : "试用所有应用共用的面板，不会执行实际动作")
-            .disabled(appState.config.panelLayout(for: rule.profile).isEmpty)
-        }
-    }
-
-    private func removeButton(_ rule: AppRule) -> some View {
-        Button { removal = rule } label: {
-            Image(systemName: "minus.circle").frame(width: 28, height: 28)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .foregroundStyle(.secondary)
-        .accessibilityLabel("移除\(rule.name)的规则")
-        .help("移除规则，恢复通用设置")
-    }
-
-    // Rows can be filtered and disappear while a native control is still bound.
-    private func binding<Value>(_ rule: AppRule, _ field: WritableKeyPath<AppRule, Value>) -> Binding<Value> {
-        Binding(
-            get: { (appState.config.rules.first { $0.id == rule.id } ?? rule)[keyPath: field] },
-            set: { newValue in
-                guard let index = appState.config.rules.firstIndex(where: { $0.id == rule.id }) else { return }
-                appState.config.rules[index][keyPath: field] = newValue
-                appState.persistConfig()
+            .accessibilityLabel("试用\(rule.name)的快捷面板")
+            .help("试用面板，不执行实际操作")
+            .disabled(appState.config.panelLayout(for: context).isEmpty)
+            Button { removal = rule } label: {
+                Image(systemName: "minus.circle").frame(width: 24, height: 26)
             }
-        )
+            .buttonStyle(.borderless)
+            .accessibilityLabel("移除\(rule.name)的规则")
+            .help("移除此应用的规则")
+        }
+    }
+}
+
+private struct RuleSummary: View {
+    @ObservedObject var appState: AppState
+    let app: AppExecutionContext
+    let rule: AppRule?
+
+    var body: some View {
+        Text(summary)
+            .font(.callout).foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var summary: String {
+        let config = appState.config
+        let effective = config.resolvedRule(for: app, override: rule)
+        guard config.preferences.enabled else { return "全部增强已暂停" }
+        guard !appState.mousePaused else { return "鼠标与触控板已暂停" }
+        let scroll = effective.scrollEnabled ? "滚动增强开" : "滚动增强关"
+        guard effective.gestureEnabled else { return "手势关  ·  " + scroll }
+        var parts = ["手势开", scroll]
+        if let source = BasketRightClick.Source(app: app.bundleIdentifier) {
+            let sources = config.preferences.collectionSources
+            let scope: String?
+            switch source {
+            case .finder:
+                if sources.contains(.finder) && sources.contains(.desktop) { scope = "" }
+                else if sources.contains(.finder) { scope = "（仅访达）" }
+                else if sources.contains(.desktop) { scope = "（仅桌面）" }
+                else { scope = nil }
+            case .photos: scope = sources.contains(.photos) ? "" : nil
+            case .browser: scope = sources.contains(.browser) ? "" : nil
+            case .pins: scope = nil
+            }
+            if let scope, effective.doubleRightClickToCollect { parts.append("双击收集开" + scope) }
+            else { parts.append("双击收集关") }
+        }
+        parts.append(effective.rightHoldCaptureEnabled ? "长按框选开" : "长按框选关")
+        parts.append(config.usesAppPanels ? effective.profile.title + "面板" : "共用面板")
+        return parts.joined(separator: "  ·  ")
     }
 }
 
@@ -215,68 +189,110 @@ private struct AppIcon: View {
     }
 }
 
-private struct AddAppRuleSheet: View {
+struct RuleEditor: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var appState: AppState
-    let onAdded: () -> Void
-
-    @State private var name = ""
-    @State private var bundleID = ""
-    @State private var profile: PanelContext = .global
+    @State var draft: AppRule
+    var onSaved: () -> Void
     @State private var warning = ""
     @State private var choosingApp = false
 
+    private var existing: Bool { appState.config.rules.contains { $0.id == draft.id } }
+    private var others: [AppRule] { appState.config.rules.filter { $0.id != draft.id } }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text("添加应用规则").font(.title3.bold())
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(existing ? "编辑应用规则" : "添加应用规则").font(.title3.bold())
+                Spacer()
+                Menu("复制其他规则") {
+                    ForEach(others) { rule in
+                        let duplicateName = others.contains { $0.id != rule.id && $0.name == rule.name }
+                        Button(duplicateName ? rule.name + " · " + (rule.bundleIdentifier ?? "按名称") : rule.name) {
+                            draft.copyOverrides(from: rule)
+                        }
+                    }
+                }
+                .fixedSize()
+                .disabled(others.isEmpty)
+            }
             Form {
-                LabeledContent("应用名称") {
+                Section {
                     HStack {
-                        TextField("例如 Obsidian", text: $name).labelsHidden()
+                        TextField("应用名称", text: $draft.name, prompt: Text("例如 Obsidian"))
                         Button("选择应用…") { choosingApp = true }
                     }
+                    TextField("应用标识符", text: Binding(get: { draft.bundleIdentifier ?? "" },
+                              set: { draft.bundleIdentifier = $0 }), prompt: Text("可选，例如 md.obsidian"))
                 }
-                TextField("标识符", text: $bundleID, prompt: Text("可选，例如 md.obsidian"))
-                if appState.config.usesAppPanels {
-                    Picker("快捷面板", selection: $profile) {
-                        ForEach(PanelContext.allCases) { Text($0.title).tag($0) }
+                Section {
+                    setting("鼠标与触控板手势", $draft.gestureEnabled)
+                    setting("滚动增强", $draft.scrollEnabled)
+                    setting("双击右键收集", $draft.doubleRightClickToCollect)
+                    setting("长按右键框选", $draft.rightHoldCaptureEnabled)
+                    if appState.config.usesAppPanels {
+                        Picker("快捷面板", selection: $draft.profile) {
+                            Text("自动识别").tag(nil as PanelContext?)
+                            ForEach(PanelContext.allCases) { Text($0.title).tag(Optional($0)) }
+                        }
                     }
+                } footer: {
+                    Text("关闭手势会停用收集和框选。收集仅适用于中转站中已选的来源。")
+                        .foregroundStyle(.secondary).font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if !warning.isEmpty {
-                Text(warning).foregroundStyle(.red).font(.callout)
+            .formStyle(.grouped)
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("生效设置").font(.callout.weight(.medium)).fixedSize()
+                RuleSummary(appState: appState, app: draft.context, rule: draft)
             }
+            if !warning.isEmpty { Text(warning).foregroundStyle(.red).font(.callout) }
             HStack {
+                Button("全部继承") { draft.copyOverrides(from: nil) }
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("添加", action: add).keyboardShortcut(.defaultAction)
+                Button("取消") { dismiss() }
+                Button(existing ? "保存" : "添加", action: save).buttonStyle(.borderedProminent)
             }
         }
-        .padding(24)
-        .frame(width: 430)
+        .padding(20)
+        .frame(width: 496, height: 520)
         .fileImporter(isPresented: $choosingApp, allowedContentTypes: [.applicationBundle]) { result in
             do {
                 let url = try result.get()
-                name = url.deletingPathExtension().lastPathComponent
-                bundleID = Bundle(url: url)?.bundleIdentifier ?? ""
+                draft.name = url.deletingPathExtension().lastPathComponent
+                draft.bundleIdentifier = Bundle(url: url)?.bundleIdentifier
                 warning = ""
             } catch { warning = error.localizedDescription }
         }
     }
 
-    private func add() {
-        let appName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let identifier = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !appName.isEmpty else { warning = "请选择应用或输入名称。"; return }
-        let duplicate = appState.config.rules.contains {
-            $0.name.lowercased() == appName.lowercased()
-                || (!identifier.isEmpty && $0.bundleIdentifier?.lowercased() == identifier.lowercased())
+    private func setting(_ label: String, _ selection: Binding<Bool?>) -> some View {
+        Picker(label, selection: selection) {
+            Text("继承").tag(nil as Bool?)
+            Text("开启").tag(Optional(true))
+            Text("关闭").tag(Optional(false))
+        }
+        .pickerStyle(.segmented)
+    }
+
+    private func save() {
+        draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let identifier = draft.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        draft.bundleIdentifier = identifier.isEmpty ? nil : identifier
+        guard !draft.name.isEmpty else { warning = "请选择应用或输入名称。"; return }
+        let duplicate = others.contains {
+            if !identifier.isEmpty { return $0.bundleIdentifier?.lowercased() == identifier.lowercased() }
+            return ($0.bundleIdentifier ?? "").isEmpty && $0.name.lowercased() == draft.name.lowercased()
         }
         guard !duplicate else { warning = "此应用已有规则。"; return }
-        let rule = AppRule(name: appName, bundleIdentifier: identifier.isEmpty ? nil : identifier, profile: profile)
-        appState.config.rules.insert(rule, at: 0)
-        appState.persistConfig(toast: "已添加「\(appName)」规则")
-        onAdded()
+        if let index = appState.config.rules.firstIndex(where: { $0.id == draft.id }) {
+            appState.config.rules[index] = draft
+        } else {
+            appState.config.rules.insert(draft, at: 0)
+        }
+        appState.persistConfig(toast: "已保存「\(draft.name)」规则")
+        onSaved()
         dismiss()
     }
 }

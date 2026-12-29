@@ -6,6 +6,116 @@ import XCTest
 @testable import MacMouseApp
 
 final class RecordingTests: XCTestCase {
+    func testDiskReserveIncludesTheCostOfJoiningSegments() {
+        let unit = RecordingSpace.megabyte
+        XCTAssertEqual(RecordingSpace.startMinimum, 512 * unit)
+        XCTAssertEqual(RecordingSpace.level(free: nil), .normal)
+        XCTAssertEqual(RecordingSpace.level(free: 1024 * unit), .normal)
+        XCTAssertEqual(RecordingSpace.level(free: 1024 * unit, mergeBytes: 512 * unit), .low)
+        XCTAssertEqual(RecordingSpace.level(free: 256 * unit), .low)
+        XCTAssertEqual(RecordingSpace.level(free: 256 * unit, mergeBytes: 1), .stop)
+        XCTAssertEqual(RecordingSpace.level(free: 1024 * unit, mergeBytes: 2048 * unit), .stop)
+    }
+
+    @MainActor
+    func testAutomaticRecordingCopyHonorsNewerContentAndExplicitCopyCanOverride() async throws {
+        let board = NSPasteboard.withUniqueName()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
+        try Data([1]).write(to: url)
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: url) }
+        let recorder = RegionRecorder(pasteboard: board)
+        let stamp = board.changeCount
+        board.clearContents()
+        XCTAssertTrue(board.setString("newer", forType: .string))
+        XCTAssertFalse(recorder.copyRecording(url, ifUnchanged: stamp))
+        XCTAssertEqual(board.string(forType: .string), "newer")
+        XCTAssertTrue(recorder.copyRecording(url))
+        XCTAssertEqual(ClipboardHistory.readContent(from: board), .files([url]))
+        let after = board.changeCount
+        XCTAssertFalse(recorder.copyRecording(url.appendingPathExtension("missing")))
+        XCTAssertEqual(after, board.changeCount)
+        XCTAssertTrue(recorder.copyRecording(url, ifUnchanged: after))
+    }
+
+    func testRecoveryRequiresUnlockedTicketAndOwnedRegularFragments() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let registry = root.appendingPathComponent("tickets")
+        defer { try? fm.removeItem(at: root) }
+        let untracked = try RecordingFiles(directory: root)
+        try Data([1]).write(to: untracked.part(1))
+        let active = try RecordingFiles(directory: root, registry: registry)
+        try Data([1]).write(to: active.part(1))
+        XCTAssertTrue(RecordingRecovery.find(in: root, registry: registry).isEmpty)
+        try active.forget()
+        func interrupt(_ customize: (RecordingFiles) throws -> Void) throws {
+            let files = try RecordingFiles(directory: root, registry: registry)
+            try customize(files)
+        }
+        try interrupt {
+            try Data([1]).write(to: $0.part(1))
+            try $0.forget()
+        }
+        try interrupt { try fm.createSymbolicLink(at: $0.part(1), withDestinationURL: untracked.part(1)) }
+        try interrupt {
+            try Data([1]).write(to: $0.part(1))
+            try Data([2]).write(to: $0.stage.appendingPathComponent("unrelated.mp4"))
+        }
+        XCTAssertTrue(RecordingRecovery.find(in: root, registry: registry).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: untracked.part(1)), Data([1]))
+    }
+
+    @MainActor
+    func testRecoveryRejectsReplacedDirectoryWhileAwaitingConfirmation() async throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Requires macOS 15") }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let registry = root.appendingPathComponent("tickets")
+        defer { try? fm.removeItem(at: root) }
+        func interrupt() throws {
+            let files = try RecordingFiles(directory: root, registry: registry)
+            try Data([1]).write(to: files.part(1))
+        }
+        try interrupt()
+        let claim = try XCTUnwrap(RecordingRecovery.find(in: root, registry: registry).first)
+        try fm.moveItem(at: claim.stage, to: root.appendingPathComponent("moved"))
+        try fm.createDirectory(at: claim.stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let file = try XCTUnwrap(claim.parts.first)
+        try Data([2]).write(to: file)
+        do {
+            _ = try await claim.restore()
+            XCTFail("A replaced folder must not be moved")
+        } catch {
+            XCTAssertEqual(try Data(contentsOf: file), Data([2]))
+        }
+    }
+
+    @MainActor
+    func testCrashRecoveryJoinsReadableClipsPreservingOriginalsAndSkippingIncompleteTail() async throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Requires macOS 15") }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let registry = root.appendingPathComponent("tickets")
+        defer { try? fm.removeItem(at: root) }
+        func interrupt() async throws {
+            let files = try RecordingFiles(directory: root, registry: registry)
+            try await Self.makeMovie(files.part(1), red: true, count: 6)
+            try await Self.makeMovie(files.part(2), red: false, count: 4)
+            try Data([1]).write(to: files.part(3))
+        }
+        try await interrupt()
+        let claim = try XCTUnwrap(RecordingRecovery.find(in: root, registry: registry).first)
+        XCTAssertEqual(claim.parts.count, 3)
+        XCTAssertTrue(RecordingRecovery.find(in: root, registry: registry).isEmpty)
+        let result = try await claim.restore()
+        let movie = try XCTUnwrap(result)
+        let duration = try await AVURLAsset(url: movie).load(.duration)
+        XCTAssertEqual(duration.seconds, 1, accuracy: 0.03)
+        XCTAssertTrue(RecordingRecovery.find(in: root, registry: registry).isEmpty)
+        let clips = movie.deletingPathExtension().appendingPathExtension("片段")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: clips.path).count, 3)
+    }
+
     func testMoveKeepsSizeOnOriginalDisplayAndIgnoresLateEvents() {
         let screen = CGRect(x: -1920, y: -420, width: 1920, height: 1080)
         let area = CGRect(x: -1300, y: -120, width: 500, height: 300)
@@ -75,48 +185,13 @@ final class RecordingTests: XCTestCase {
         XCTAssertEqual(releases, [false])
         handle.mouseDown(with: try mouse(.leftMouseDown))
         handle.mouseDragged(with: try mouse(.leftMouseDragged, x: 18))
-        func key(_ code: CGKeyCode = 53, down: Bool = true, repeating: Bool = false) throws -> Bool {
-            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down))
-            if repeating { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
-            return handle.escape.consumes(event)
-        }
-        XCTAssertFalse(try key(36))
-        XCTAssertFalse(try key(down: false))
-        XCTAssertEqual(releases, [false])
-        XCTAssertTrue(try key(), "Esc must not reach the foreground app")
-        XCTAssertEqual(releases, [false, true])
+        handle.rightMouseDown(with: try mouse(.rightMouseDown))
         handle.mouseUp(with: try mouse(.leftMouseUp))
-        XCTAssertTrue(try key(repeating: true))
-        XCTAssertTrue(try key(down: false))
-        XCTAssertFalse(try key())
         XCTAssertEqual(releases, [false, true])
         handle.mouseDown(with: try mouse(.leftMouseDown))
         handle.mouseDragged(with: try mouse(.leftMouseDragged, x: 18))
         handle.mouseUp(with: try mouse(.leftMouseUp))
-        XCTAssertFalse(try key())
         XCTAssertEqual(releases, [false, true, false])
-    }
-
-    @MainActor
-    func testEscapeHeldAcrossMovesCannotCancelNextMove() throws {
-        let monitor = EscapeKeyMonitor()
-        let down = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
-        let up = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: false))
-        let repeated = try XCTUnwrap(down.copy())
-        repeated.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
-        var cancelled: [Int] = []
-        monitor.start(globally: false) { cancelled.append(1) }
-        XCTAssertFalse(monitor.consumes(repeated))
-        XCTAssertTrue(monitor.consumes(down))
-        monitor.stop()
-        monitor.start(globally: false) { cancelled.append(2) }
-        XCTAssertTrue(monitor.consumes(repeated))
-        XCTAssertTrue(monitor.consumes(up))
-        XCTAssertEqual(cancelled, [1])
-        XCTAssertTrue(monitor.consumes(down))
-        XCTAssertTrue(monitor.consumes(up))
-        XCTAssertEqual(cancelled, [1, 2])
-        XCTAssertFalse(monitor.consumes(down))
     }
 
     @MainActor

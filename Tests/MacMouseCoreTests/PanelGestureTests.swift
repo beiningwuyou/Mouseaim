@@ -71,10 +71,119 @@ final class PanelGestureTests: XCTestCase {
         }
     }
 
+    func testMiddleHoldSelectsPinAndPasteBelowTheWheelInEachApp() {
+        let value = MacMouseConfiguration.default
+        let contexts: [(AppExecutionContext, PanelContext)] = [
+            (finder, .finder),
+            (AppExecutionContext(bundleIdentifier: "com.apple.Notes"), .global),
+            (AppExecutionContext(bundleIdentifier: "com.apple.Safari"), .browser)
+        ]
+        for (app, context) in contexts {
+            let firstX = context == .browser ? -136.0 : -34.0
+            for (index, action) in ["pinClipboard", "paste"].enumerated() {
+                let engine = MouseGestureEngine()
+                let down = engine.handleMouseDown(button: .middle, at: origin, nowMs: 0, config: value, appContext: app)
+                guard case .scheduleHoldTimer(let token, _) = down.first else { return XCTFail("Missing hold timer") }
+                XCTAssertEqual(engine.handleHoldTimerFired(token: token, config: value),
+                               [.openRadialPanel(center: origin, context: context)])
+                let point = Point2D(x: origin.x + firstX + 68 * Double(index), y: origin.y + 216)
+                XCTAssertEqual(engine.handleMouseMovedOrDragged(button: .middle, at: point, config: value, appContext: app),
+                               [.updateRadialPanelHighlight(slotIndex: 10 + index), .consume])
+                XCTAssertEqual(engine.handleMouseUp(button: .middle, at: point, config: value, appContext: app),
+                               [.closeRadialPanel, .executeAction(actionID: action, context: context), .consume])
+                XCTAssertEqual(engine.state, .idle)
+            }
+        }
+    }
+
+    func testHoldUpOverridesOnlyTheMouseTopSlotInSharedAndAppLayouts() {
+        let command = CustomAction(id: "user-up", name: "向上操作", type: .appleShortcut, target: "向上操作")
+        for useAppPanels in [false, true] {
+            var value = MacMouseConfiguration.default
+            value.usesAppPanels = useAppPanels
+            value.customActions[command.id] = command
+            let original = value
+            value.keys[.middle]?.holdUp = command.id
+            for context in PanelContext.allCases {
+                let regular = original.panelLayout(for: context)
+                XCTAssertEqual(original.middleHoldLayout(for: context), regular)
+                XCTAssertEqual(value.panelLayout(for: context), regular)
+                let mouse = value.middleHoldLayout(for: context)
+                XCTAssertEqual(mouse.slots.first, command.id)
+                XCTAssertEqual(mouse.slots.dropFirst(), regular.slots.dropFirst())
+                XCTAssertEqual(mouse.tools, regular.tools)
+            }
+
+            let layout = value.middleHoldLayout(for: .finder)
+            for (index, action) in layout.slots.enumerated() {
+                let engine = open(value)
+                let angle = Double(index) * 2 * .pi / Double(layout.slots.count)
+                let at = Point2D(x: origin.x + 118 * sin(angle), y: origin.y - 118 * cos(angle))
+                XCTAssertEqual(engine.handleMouseMovedOrDragged(button: .middle, at: at, config: value),
+                               [.updateRadialPanelHighlight(slotIndex: index), .consume])
+                XCTAssertEqual(engine.handleMouseUp(button: .middle, at: at, config: value, appContext: finder),
+                               [.closeRadialPanel, .executeAction(actionID: action, context: .finder), .consume])
+                XCTAssertEqual(engine.state, .idle)
+            }
+        }
+    }
+
+    func testTrackpadHoldNeverSubstitutesTheMouseUpwardAction() {
+        var value = MacMouseConfiguration.default
+        value.keys[.middle]?.holdUp = "copy"
+        let engine = MouseGestureEngine()
+        let down = engine.handleMouseDown(button: .middle, at: origin, nowMs: 0, config: value,
+                                          appContext: finder, trackpadInput: true)
+        guard case .scheduleHoldTimer(let token, _) = down.first else { return XCTFail() }
+        XCTAssertEqual(engine.handleHoldTimerFired(token: token, config: value),
+                       [.openRadialPanel(center: origin, context: .finder)])
+        let up = Point2D(x: origin.x, y: origin.y - 126)
+        XCTAssertEqual(engine.handleMouseUp(button: .middle, at: up, config: value),
+                       [.closeRadialPanel, .executeAction(actionID: "organize", context: .finder), .consume])
+    }
+
+    func testHoldUpWithNoWheelPreservesToolbarAndWorksWhenNoPanelIsShown() {
+        var value = MacMouseConfiguration.default
+        value.usesAppPanels = true
+        value.keys[.middle]?.holdUp = "copy"
+        value.editPanel(.finder) { $0.showWheel = false }
+        value.setPanelTools(["path"], for: .finder)
+        let up = Point2D(x: origin.x, y: origin.y - 80)
+        let bar = Point2D(x: origin.x, y: origin.y + 50)
+        XCTAssertFalse(value.middleHoldLayout(for: .finder).hasWheel)
+        XCTAssertEqual(open(value).handleMouseUp(button: .middle, at: bar, config: value),
+                       [.closeRadialPanel, .executeAction(actionID: "path", context: .finder), .consume])
+        XCTAssertEqual(open(value).handleMouseUp(button: .middle, at: up, config: value),
+                       [.closeRadialPanel, .executeAction(actionID: "copy", context: .finder), .consume])
+        value.setPanelTools([], for: .finder)
+        XCTAssertEqual(open(value).handleMouseUp(button: .middle, at: origin, config: value), [.consume])
+        XCTAssertEqual(open(value).handleMouseUp(button: .middle, at: up, config: value),
+                       [.executeAction(actionID: "copy", context: .finder), .consume])
+    }
+
+    func testHoldUpPanelCancelsAtCenterAfterAppSwitchOrWhenBindingChanges() {
+        var value = MacMouseConfiguration.default
+        value.keys[.middle]?.holdUp = "copy"
+        let up = Point2D(x: origin.x, y: origin.y - 126)
+        let editor = AppExecutionContext(bundleIdentifier: "com.apple.TextEdit")
+        for (point, context) in [(origin, finder), (up, editor)] {
+            let engine = open(value)
+            XCTAssertEqual(engine.handleMouseMovedOrDragged(button: .middle, at: up, config: value),
+                           [.updateRadialPanelHighlight(slotIndex: 0), .consume])
+            XCTAssertEqual(engine.handleMouseUp(button: .middle, at: point, config: value, appContext: context),
+                           [.closeRadialPanel, .consume])
+            XCTAssertEqual(engine.state, .idle)
+        }
+        let stale = open(value)
+        value.keys[.middle]?.holdUp = "paste"
+        XCTAssertEqual(stale.handleMouseUp(button: .middle, at: up, config: value), [.closeRadialPanel, .consume])
+    }
+
     func testSharedWheelCancelsAtOriginOrOutside() {
         let value = MacMouseConfiguration.default
         let tool = Point2D(x: origin.x, y: origin.y - 126)
-        for point in [origin, Point2D(x: origin.x - 40, y: origin.y - 40), Point2D(x: origin.x, y: origin.y + 216)] {
+        for point in [origin, Point2D(x: origin.x - 40, y: origin.y - 40),
+                      Point2D(x: origin.x + 69, y: origin.y + 216), Point2D(x: origin.x, y: origin.y + 249)] {
             let engine = open(value)
             XCTAssertEqual(engine.handleMouseMovedOrDragged(button: .middle, at: tool, config: value),
                            [.updateRadialPanelHighlight(slotIndex: 0), .consume])
@@ -86,7 +195,7 @@ final class PanelGestureTests: XCTestCase {
         let value = MacMouseConfiguration.default
         let bounds = Rect2D(x: 1106, y: 1440, width: 1800, height: 1169)
         let press = Point2D(x: 2900, y: 2600)
-        let center = Point2D(x: 2718, y: 2421)
+        let center = Point2D(x: 2718, y: 2353)
         let engine = open(value, at: press, bounds: bounds, center: center)
         XCTAssertEqual(engine.handleMouseUp(button: .middle, at: .init(x: center.x, y: center.y - 126), config: value),
                        [.closeRadialPanel, .executeAction(actionID: "organize", context: .finder), .consume])
@@ -94,7 +203,7 @@ final class PanelGestureTests: XCTestCase {
         let actual = RadialWheelMath.clampedPanelCenter(origin: press, visibleBounds: bounds, layout: browser)
         XCTAssertEqual(actual.y, 2353)
         for i in browser.tools.indices {
-            let point = Point2D(x: actual.x + Double(i - 1) * 68, y: actual.y + 216)
+            let point = Point2D(x: actual.x + Double(i - 2) * 68, y: actual.y + 216)
             XCTAssertEqual(RadialWheelMath.actionIndex(from: actual, to: point, layout: browser), 10 + i)
         }
     }
@@ -106,8 +215,8 @@ final class PanelGestureTests: XCTestCase {
         value.sharedTools = ["clipboard", shortcut.id]
         let bounds = Rect2D(x: -1440, y: -200, width: 1440, height: 900)
         let press = Point2D(x: -1438, y: 696)
-        let center = Point2D(x: -1252, y: 512)
-        let target = Point2D(x: -1178, y: 410)
+        let center = Point2D(x: -1252, y: 444)
+        let target = Point2D(x: -1178, y: 342)
         let engine = open(value, at: press, bounds: bounds, center: center)
         XCTAssertEqual(engine.handleMouseUp(button: .middle, at: target, config: value),
                        [.closeRadialPanel, .executeAction(actionID: shortcut.id, context: .finder), .consume])

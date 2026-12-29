@@ -18,7 +18,7 @@ struct ShortcutListView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .accessibilityLabel("关闭")
-                .help("关闭 (Esc)")
+                .help("关闭")
             }
             .frame(height: 28)
             .padding(.horizontal, 6)
@@ -30,7 +30,7 @@ struct ShortcutListView: View {
                     .buttonStyle(.borderless)
                 Spacer()
                 if !library.loading && !library.items.isEmpty {
-                    Text("↑↓ 选择    ↩ 运行")
+                    Text("点按指令运行")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -82,23 +82,16 @@ struct ShortcutListView: View {
             if rows.isEmpty {
                 ContentUnavailableView("未找到快捷指令", systemImage: "magnifyingglass")
             } else {
-                let selection = library.selectedID ?? rows.first?.id
-                ScrollViewReader { reader in
-                    List(rows) { item in
-                        ShortcutListRow(item: item, selected: selection == item.id) {
-                            library.runItem(item)
-                        }
-                        .id(item.id)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
-                        .listRowSeparator(.hidden)
+                List(rows) { item in
+                    ShortcutListRow(item: item) {
+                        library.runItem(item)
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .onChange(of: selection) { _, id in
-                        if let id { reader.scrollTo(id) }
-                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
+                    .listRowSeparator(.hidden)
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
                 .privacySensitive()
             }
         }
@@ -107,7 +100,6 @@ struct ShortcutListView: View {
 
 private struct ShortcutListRow: View {
     let item: AppleShortcut
-    let selected: Bool
     let run: () -> Void
     @State private var hovering = false
 
@@ -129,11 +121,10 @@ private struct ShortcutListRow: View {
         .buttonStyle(.plain)
         .background {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(hovering ? 0.07 : 0))
+                .fill(Color.accentColor.opacity(hovering ? 0.14 : 0))
         }
         .onHover { hovering = $0 }
         .accessibilityLabel(Text(verbatim: item.name))
         .accessibilityHint("运行快捷指令")
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }

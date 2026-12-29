@@ -23,7 +23,7 @@ struct AIServicesView: View {
                         .accessibilityLabel(ai.suspendedSession == nil ? "打开 AI 面板" : "返回 AI 面板")
                 }
             } footer: {
-                Text("整理文段和快捷 Skill 会直接向指定服务发送选文。")
+                Text("可在「隐私与数据」中为整理文段和各个 Skill 设置发送前确认。")
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             }
             Section {
@@ -143,12 +143,14 @@ struct AIServiceEditor: View {
     @State private var path = ""
     @State private var model = ""
     @State private var effort = ""
+    @State private var speed = false
     @State private var enabled = true
     @State private var makeDefault = false
     @State private var saving = false
     @State private var loading = false
     @State private var errorMessage: String?
     private var cleanModel: String { model.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var prioritizesSpeed: Bool { item.id == "codex" && speed }
     private var custom: Bool { AIPoint.isCustom(item.id) }
     private var choices: [AIModelChoice] { ai.catalog.choices[item.id] ?? [] }
     private var levels: [String] { ai.catalog.levels(service: item.id, model: cleanModel) }
@@ -180,17 +182,39 @@ struct AIServiceEditor: View {
                     Toggle("启用服务", isOn: $enabled)
                     Toggle("设为默认服务", isOn: $makeDefault)
                         .disabled(!enabled || ai.settings.defaultService == item.id)
-                    modelSelection.disabled(!enabled || loading)
-                    Picker("推理强度", selection: $effort) {
-                        Text(effortHint).tag("")
-                        ForEach(levels, id: \.self) { level in Text(level).tag(level) }
-                        if !effort.isEmpty && !levels.contains(effort) {
-                            Text(effort + "（需重新选择）").tag(effort)
-                        }
+                    if item.id == "codex" {
+                        Toggle("速度优先", isOn: $speed)
+                            .disabled(!enabled)
+                            .onChange(of: speed) { errorMessage = nil }
                     }
-                    .disabled(!enabled)
+                    if prioritizesSpeed {
+                        if let fast = ai.catalog.fastCodex {
+                            LabeledContent("日常模型", value: fast.model)
+                                .lineLimit(1).truncationMode(.middle).help(fast.model)
+                            if let capable = ai.catalog.capableCodex {
+                                LabeledContent("高能力模型", value: capable.model)
+                                LabeledContent("推理强度", value: fast.effort == capable.effort
+                                    ? fast.effort + "（最低）" : "各自最低档")
+                            } else {
+                                LabeledContent("推理强度", value: fast.effort + "（最低）")
+                            }
+                        } else {
+                            Text("暂无可用的轻量模型，将沿用手动选择或 CLI 默认设置。")
+                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else {
+                        modelSelection.disabled(!enabled || loading)
+                        Picker("推理强度", selection: $effort) {
+                            Text(effortHint).tag("")
+                            ForEach(levels, id: \.self) { level in Text(level).tag(level) }
+                            if !effort.isEmpty && !levels.contains(effort) {
+                                Text(effort + "（需重新选择）").tag(effort)
+                            }
+                        }
+                        .disabled(!enabled)
+                    }
                 } footer: {
-                    Text(notes).fixedSize(horizontal: false, vertical: true)
+                    Text(notes).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Section("可执行文件") {
@@ -210,17 +234,18 @@ struct AIServiceEditor: View {
             HStack {
                 if saving || loading { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存", action: save).keyboardShortcut(.defaultAction).disabled(loading)
+                Button("取消") { dismiss() }
+                Button("保存", action: save).buttonStyle(.borderedProminent).disabled(loading)
             }.padding(18)
         }
         .disabled(saving)
         .interactiveDismissDisabled(saving)
-        .frame(width: 510, height: 455)
+        .frame(width: 510, height: item.id == "codex" ? 520 : 455)
         .onAppear {
             path = ai.settings.paths[item.id] ?? (custom ? item.path : "")
             model = ai.settings.models[item.id] ?? ""
             effort = ai.settings.efforts?[item.id] ?? ""
+            speed = ai.settings.codexSpeedPreferred == true
             enabled = !ai.settings.disabled.contains(item.id)
             makeDefault = ai.settings.defaultService == item.id
         }
@@ -234,6 +259,12 @@ struct AIServiceEditor: View {
 
     private var notes: String {
         if custom { return "仅使用受信任的程序。通过标准输入传入文字，模型与强度分别使用 --model 和 --reasoning-effort，留空则省略。" }
+        if prioritizesSpeed {
+            let hint = ai.catalog.fastCodex == nil ? "" : (ai.catalog.capableCodex == nil
+                ? "高能力模型暂不可用，所有 Skill 使用日常模型。"
+                : "可在编辑 Skill 时指定高能力模型。")
+            return hint + "每次使用独立会话。预热可能联网，不发送正文。关闭后恢复手动设置。"
+        }
         if item.id == "codex" { return "可从本地缓存选择模型或直接输入。留空沿用本机配置，运行时跳过项目规则和插件。" }
         return "留空沿用 CLI 设置。获取模型列表可能需要联网登录。"
     }
@@ -273,11 +304,14 @@ struct AIServiceEditor: View {
     }
 
     private func save() {
-        guard AIPoint.validModel(cleanModel) else {
+        // Fast mode is an override. Keep the saved manual choices even if the cache has changed.
+        let savedModel = prioritizesSpeed ? (ai.settings.models[item.id] ?? "") : cleanModel
+        let savedEffort = prioritizesSpeed ? (ai.settings.efforts?[item.id] ?? "") : effort
+        guard AIPoint.validModel(savedModel) else {
             errorMessage = "请输入有效的模型标识，或留空。"
             return
         }
-        guard effort.isEmpty || levels.contains(effort) else {
+        guard prioritizesSpeed || savedEffort.isEmpty || levels.contains(savedEffort) else {
             errorMessage = "请为该模型选择可用的推理强度。"
             return
         }
@@ -285,7 +319,8 @@ struct AIServiceEditor: View {
         Task {
             defer { saving = false }
             do {
-                try await ai.setService(item.id, path: path, model: cleanModel, effort: effort, enabled: enabled, makeDefault: makeDefault)
+                try await ai.setService(item.id, path: path, model: savedModel, effort: savedEffort,
+                                        enabled: enabled, makeDefault: makeDefault, codexSpeedPreferred: speed)
                 dismiss()
             } catch { errorMessage = error.localizedDescription }
         }

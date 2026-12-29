@@ -46,6 +46,21 @@ final class FileActionTests: XCTestCase {
         XCTAssertEqual(store.load(), changed)
     }
 
+    func testFinderSnapshotExcludesRetiredKeyboardActionsButKeepsAppleShortcuts() {
+        var config = MacMouseConfiguration.default
+        let legacy = CustomAction(id: "old-copy", name: "旧复制", type: .shortcut, target: "⌘C")
+        let reserved = CustomAction(id: "kbd-⌘B", name: "旧标识", type: .openApp, target: "Finder")
+        let allowed = CustomAction(id: "note", name: "速记", type: .appleShortcut, target: "速记")
+        for action in [legacy, reserved, allowed] {
+            config.customActions[action.id] = action
+            config.menu[.file]?.append(FinderMenuEntry(id: action.id))
+        }
+        let snapshot = ConfigStore(baseDirectory: folder).buildMenuSnapshot(from: config)
+        let ids = snapshot.scenes["file"]?.filter(\.isCustom).map(\.id)
+        XCTAssertEqual(ids, [allowed.id])
+        XCTAssertTrue(config.menuEntries(for: .file).contains { $0.id == legacy.id })
+    }
+
     func testFileToolsCatalogAndDisabledBasket() {
         var config = MacMouseConfiguration.default
         let store = ConfigStore(baseDirectory: folder)

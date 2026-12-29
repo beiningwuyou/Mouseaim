@@ -1,10 +1,12 @@
 import AppKit
+import Combine
 import MacMouseCore
 
 @MainActor
 public final class StatusBarController: NSObject {
     private var statusItem: NSStatusItem?
     private var stopItem: NSStatusItem?
+    private var pauseObserver: AnyCancellable?
     private weak var appState: AppState?
     private let onShowSettings: () -> Void
     private let onOpenRealFileTools: () -> Void
@@ -35,6 +37,9 @@ public final class StatusBarController: NSObject {
             button.image = mark
         }
         statusItem = item
+        pauseObserver = appState?.ai.privacy.$pausedUntil.dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.rebuildMenu() }
         rebuildMenu()
     }
 
@@ -65,7 +70,8 @@ public final class StatusBarController: NSObject {
         menu.addItem(deviceItem)
 
         menu.addItem(.separator())
-        for id in ActionCatalog.dailyToolIDs {
+        // The pin command already lives in the desktop pins submenu.
+        for id in ActionCatalog.sharedToolChoices where id != "pinClipboard" && id != "paste" {
             let descriptor = ActionCatalog.descriptor(for: id, customActions: [:])
             let stop = id == "fullRecord" && appState.isRecording
             let row = menu.addItem(withTitle: stop ? "停止录屏并保存" : descriptor.title,
@@ -85,7 +91,7 @@ public final class StatusBarController: NSObject {
             menu.addItem(withTitle: "将上次录屏转为 GIF", action: #selector(recordingGIF), keyEquivalent: "").target = self
             menu.addItem(withTitle: "在访达中显示上次录屏", action: #selector(revealRecording), keyEquivalent: "").target = self
             if appState.basketAvailable {
-                menu.addItem(withTitle: "添加上次录屏至中转站", action: #selector(collectRecording), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "将上次录屏加入中转站", action: #selector(collectRecording), keyEquivalent: "").target = self
             }
         }
         let count = appState.screenshotPins.count
@@ -100,20 +106,38 @@ public final class StatusBarController: NSObject {
         let row = menu.addItem(withTitle: "桌面贴图", action: nil, keyEquivalent: "")
         row.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
         row.submenu = pins
+        let privacy = NSMenu()
+        if let date = appState.ai.privacy.pausedUntil {
+            privacy.addItem(withTitle: "恢复剪贴板记录（已暂停至 \(date.formatted(date: .omitted, time: .shortened))）",
+                            action: #selector(resumeHistory), keyEquivalent: "").target = self
+            privacy.addItem(.separator())
+        } else if appState.config.preferences.enabled && appState.config.preferences.clipboardHistoryEnabled {
+            for minutes in [5, 15, 60] {
+                let choice = privacy.addItem(withTitle: "暂停剪贴板记录 \(minutes) 分钟",
+                                             action: #selector(pauseHistory(_:)), keyEquivalent: "")
+                choice.target = self
+                choice.tag = minutes
+            }
+            privacy.addItem(.separator())
+        }
+        privacy.addItem(withTitle: "隐私与数据设置…", action: #selector(showPrivacy), keyEquivalent: "").target = self
+        let access = menu.addItem(withTitle: "隐私与数据", action: nil, keyEquivalent: "")
+        access.image = NSImage(systemSymbolName: "hand.raised", accessibilityDescription: nil)
+        access.submenu = privacy
         menu.addItem(withTitle: "打开本地存档", action: #selector(openArchive), keyEquivalent: "").target = self
         menu.addItem(.separator())
 
         if appState.config.preferences.enabled {
             let mouse = appState.mousePaused ? "恢复鼠标与触控板" : "暂停鼠标与触控板"
-            menu.addItem(withTitle: mouse, action: #selector(toggleMouse), keyEquivalent: "p").target = self
+            menu.addItem(withTitle: mouse, action: #selector(toggleMouse), keyEquivalent: "").target = self
         }
         let toggleTitle = appState.config.preferences.enabled ? "暂停全部增强…" : "恢复全部增强"
         let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleEnabled),
-                                    keyEquivalent: appState.config.preferences.enabled ? "" : "p")
+                                    keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
 
-        let openItem = NSMenuItem(title: "Mouseaim 设置…", action: #selector(openSettings), keyEquivalent: ",")
+        let openItem = NSMenuItem(title: "Mouseaim 设置…", action: #selector(openSettings), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
 
@@ -145,11 +169,18 @@ public final class StatusBarController: NSObject {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出 Mouseaim", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 Mouseaim", action: #selector(quitApp), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
 
         item.menu = menu
+    }
+
+    @objc private func pauseHistory(_ sender: NSMenuItem) { appState?.ai.privacy.pause(minutes: sender.tag) }
+    @objc private func resumeHistory() { appState?.ai.privacy.resume() }
+    @objc private func showPrivacy() {
+        appState?.selectSection(.privacy)
+        onShowSettings()
     }
 
     @objc private func toggleMouse() { appState?.toggleMousePause() }
@@ -170,7 +201,7 @@ public final class StatusBarController: NSObject {
     }
     @objc private func collectRecording() {
         if let appState, appState.basketAvailable, let url = appState.recorder.lastRecording {
-            appState.fileBasket.add([url])
+            appState.fileBasket.collect([url])
         }
     }
     @objc private func pinClipboard() { appState?.clipboardHistory.pinCurrentImage() }

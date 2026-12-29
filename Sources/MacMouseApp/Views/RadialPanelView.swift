@@ -10,10 +10,11 @@ struct RadialEditorLayout {
     let gap: CGFloat
     let stacked: Bool
 
-    init(width: CGFloat) {
+    init(width: CGFloat, toolCount: Int = 0) {
         inset = width < 760 ? 18 : 24
         gap = width < 760 ? 16 : 22
-        stacked = width < Self.wheelWidth + Self.inspectorWidth + gap + 2 * inset
+        let previewWidth = max(Self.wheelWidth, CGFloat(toolCount) * RadialWheelMath.utilityWidth)
+        stacked = width < previewWidth + Self.inspectorWidth + gap + 2 * inset
     }
 }
 
@@ -51,6 +52,7 @@ struct RadialPanelView: View {
         }
         return appState.config.panelLayout(for: context)
     }
+    private var fixedTools: [String] { perApp ? [] : appState.config.panelLayout(for: .global).tools }
     private var slots: [String] { appState.config.wheelSlots(for: context) }
     private var index: Int { min(7, max(0, appState.selectedSlot)) }
     private var sharedIndex: Int { min(sharedPosition, tools.count, toolLimit - 1) }
@@ -62,7 +64,7 @@ struct RadialPanelView: View {
 
     var body: some View {
         GeometryReader { bounds in
-            editor(RadialEditorLayout(width: bounds.size.width), compact: bounds.size.height < 614)
+            editor(RadialEditorLayout(width: bounds.size.width, toolCount: layout.tools.count), compact: bounds.size.height < 614)
         }
         .sheet(item: $picking) { destination in actionPicker(destination) }
         .sheet(isPresented: $showingBrowserTrial) {
@@ -97,6 +99,18 @@ struct RadialPanelView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: compact ? 12 : 16) {
                 header
+                let up = appState.config.binding(for: .middle).holdUp
+                if middleOpensPanel, up != "none" {
+                    HStack {
+                        Text("中键长按后上滑会使用「\(descriptor(up).title)」，触控板仍使用这里的布局。")
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Button("更改…") {
+                            appState.selectedButton = .middle
+                            appState.selectSection(.keys)
+                        }.buttonStyle(.link).accessibilityLabel("更改中键长按后上滑动作")
+                    }
+                    .font(.callout)
+                }
                 columns {
                     preview(stacked: metrics.stacked, compact: compact)
                     VStack(alignment: .leading, spacing: 16) {
@@ -216,6 +230,7 @@ struct RadialPanelView: View {
         } else {
             compact ? 442 : 462
         }
+        let stripWidth = CGFloat(layout.tools.count) * RadialWheelMath.utilityWidth
         return VStack(spacing: PanelLayout.wheelToolGap) {
             if !perApp {
                 RadialWheel(
@@ -244,7 +259,7 @@ struct RadialPanelView: View {
             if !perApp && !layout.tools.isEmpty {
                 PanelTools(ids: layout.tools, customActions: [:],
                            selected: selectedBrowserID.flatMap { layout.tools.firstIndex(of: $0) }.map { $0 + layout.slots.count },
-                           recording: false, offsetIndex: layout.slots.count,
+                           recording: false, offsetIndex: layout.slots.count, fixedPrefix: fixedTools.count,
                            perform: { selectedBrowserID = $0 }, reorder: reorderBrowserTool)
             } else if !layout.tools.isEmpty {
                 PanelTools(ids: layout.tools, customActions: appState.config.customActions,
@@ -256,7 +271,7 @@ struct RadialPanelView: View {
                 }, reorder: reorderTool)
             }
         }
-        .frame(minWidth: RadialEditorLayout.wheelWidth, maxWidth: stacked ? .infinity : 425, minHeight: minHeight)
+        .frame(minWidth: RadialEditorLayout.wheelWidth, maxWidth: stacked ? .infinity : max(425, stripWidth), minHeight: minHeight)
         .background { WheelBackdrop() }
     }
 
@@ -314,7 +329,7 @@ struct RadialPanelView: View {
             }.pickerStyle(.inline)
             Divider()
             shortcutMenu(for: .direction(index))
-            Button("更多动作与快捷键…", systemImage: "keyboard") { picking = .direction(index) }
+            Button("更多动作…", systemImage: "ellipsis.circle") { picking = .direction(index) }
         } label: {
             Label(current.title, systemImage: current.symbolName).lineLimit(1).truncationMode(.middle)
         }
@@ -369,6 +384,12 @@ struct RadialPanelView: View {
             .padding(.horizontal, 14).padding(.vertical, 12)
             .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 14))
 
+            if !fixedTools.isEmpty {
+                let names = fixedTools.map { "「" + descriptor($0).shortTitle + "」" }.joined(separator: "或")
+                Text("长按唤出圆盘，移到下方的\(names)上松开即可。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("动作库").font(.headline)
@@ -379,7 +400,7 @@ struct RadialPanelView: View {
                     Button("自定义 Skill") { appState.selectSection(.skills) }.buttonStyle(.link)
                 }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 6) {
-                    ForEach(ActionCatalog.dailyToolIDs, id: \.self) { id in
+                    ForEach(ActionCatalog.sharedToolChoices, id: \.self) { id in
                         paletteItem(id, active: id == current?.id)
                     }
                 }
@@ -430,7 +451,7 @@ struct RadialPanelView: View {
                                     }
                                 }
                                 .labelsHidden()
-                                .help("选择要替换的工具，也可在预览中拖动或用左右方向键排序")
+                                .help("选择要替换的工具，也可在预览中拖动排序")
                                 Button("替换…") { picking = .tool(toolIndex) }
                             }
                             Divider()
@@ -439,14 +460,14 @@ struct RadialPanelView: View {
                             if !tools.isEmpty { orderControls(toolIndex) }
                             Spacer()
                             Menu {
-                                let choices = RadialWheelMath.utilityIDs + ["translateObject", "translateArea", "pageOCR"]
+                                let choices = RadialWheelMath.utilityIDs + ["pinClipboard", "phrases", "localSkill", "quickSkills", "translateObject", "translateArea", "pageOCR"]
                                 ForEach(choices.filter { !tools.contains($0) }, id: \.self) { id in
                                     let action = descriptor(id)
                                     Button(action.title, systemImage: action.symbolName) { assign(id, to: .tool(tools.count)) }
                                 }
                                 Divider()
                                 shortcutMenu(for: .tool(tools.count))
-                                Button("更多动作与快捷键…", systemImage: "keyboard") { picking = .tool(tools.count) }
+                                Button("更多动作…", systemImage: "ellipsis.circle") { picking = .tool(tools.count) }
                             } label: {
                                 Label("添加工具", systemImage: "plus")
                             }
@@ -501,10 +522,11 @@ struct RadialPanelView: View {
     }
 
     private func reorderBrowserTool(_ source: Int, _ target: Int) {
-        var ids = layout.tools
-        guard source != target, ids.indices.contains(source), ids.indices.contains(target) else { return }
-        let id = ids.remove(at: source)
-        ids.insert(id, at: target)
+        let offset = fixedTools.count
+        var ids = Array(layout.tools.dropFirst(offset))
+        guard source != target, ids.indices.contains(source - offset), ids.indices.contains(target - offset) else { return }
+        let id = ids.remove(at: source - offset)
+        ids.insert(id, at: target - offset)
         selectedBrowserID = id
         appState.config.browserTools = ids
         appState.persistConfig()
@@ -557,14 +579,14 @@ struct RadialPanelView: View {
             ids.append("none")
         case .tool(let i):
             if !perApp {
-                ids = ActionCatalog.dailyToolIDs + custom.values.filter { $0.type == .appleShortcut }.map(\.id).sorted()
+                ids = ActionCatalog.sharedToolChoices + custom.values.filter { $0.type == .appleShortcut }.map(\.id).sorted()
             }
             title = i < tools.count ? "替换工具" : "添加工具"
             current = i < tools.count ? tools[i] : ""
             if perApp || i >= tools.count { ids.removeAll { $0 != current && tools.contains($0) } }
         }
         return ActionPickerSheet(title: title, actionIDs: ids, currentActionID: current,
-                                 customActions: custom, allowShortcutRecording: perApp) { id in
+                                 customActions: custom) { id in
             assign(id, to: destination)
         }
     }
@@ -662,7 +684,7 @@ struct LiveRadialPanelSheet: View {
             HStack {
                 Text(appState.config.usesAppPanels ? "试用\(context.title)面板" : "试用快捷面板").font(.headline)
                 Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("关闭") { dismiss() }
             }
             VStack(spacing: PanelLayout.wheelToolGap) {
                 if layout.hasWheel {
@@ -695,7 +717,7 @@ struct LiveRadialPanelSheet: View {
                 Text(result ?? "按住左键，移到动作上松开")
                     .font(.body.weight(.medium))
                     .lineLimit(1).truncationMode(.middle)
-                Text("可连续试用，不会执行实际操作。按 Esc 结束。")
+                Text("可连续试用，不会执行实际操作。点「关闭」结束。")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

@@ -5,6 +5,45 @@ import XCTest
 
 /// No network, account login or real CLI calls.
 final class AIServiceTests: XCTestCase {
+    func testSpeedModeUsesSavedSkillPreferenceNotNameOrService() throws {
+        let codex = try XCTUnwrap(AIPoint.supported.first { $0.id == "codex" })
+        let other = try XCTUnwrap(AIPoint.supported.first { $0.id == "agy" })
+        var catalog = AIModelCatalog(choices: ["codex": [
+            .init(id: "gpt-6-luna", efforts: ["low"]),
+            .init(id: "gpt-6.3-astra", efforts: ["ultra", "low"]),
+            .init(id: "gpt-6.2-astra", efforts: ["minimal", "low"])
+        ]])
+        var settings = AISettings()
+        settings.codexSpeedPreferred = true
+        settings.models = ["codex": "manual", "agy": "other"]
+        settings.setEffort("high", for: "codex")
+        let templates = AISkill.promptTemplates
+        XCTAssertEqual(templates.filter { $0.prefersCapableCodex == true }.map(\.name), ["整理报错", "需求转开发任务"])
+        for item in templates {
+            let selected = catalog.configured(codex, settings: settings, for: item)
+            XCTAssertEqual(selected.model, item.prefersCapableCodex == true ? "gpt-6.3-astra" : "gpt-6-luna")
+            XCTAssertEqual(selected.effort, "low")
+        }
+        var skill = try XCTUnwrap(templates.first { $0.name == "整理报错" })
+        skill.name = "故障摘要"
+        settings.saveSkill(skill)
+        let decoded = try JSONDecoder().decode(AISettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(decoded.skills.last, skill)
+        XCTAssertEqual(catalog.configured(other, settings: settings, for: skill).model, "other")
+        XCTAssertEqual(catalog.configured(codex, settings: settings, for: skill).model, "gpt-6.3-astra")
+        var custom = AISkill.defaults[0]
+        custom.name = "整理报错"
+        XCTAssertEqual(catalog.configured(codex, settings: settings, for: custom).model, "gpt-6-luna")
+        catalog.choices["codex"]?[1].efforts = ["high"]
+        XCTAssertEqual(catalog.configured(codex, settings: settings, for: skill).effort, "minimal")
+        catalog.choices["codex"]?.removeLast()
+        XCTAssertEqual(catalog.configured(codex, settings: settings, for: skill).model, "gpt-6-luna")
+        settings.codexSpeedPreferred = nil
+        let manual = catalog.configured(codex, settings: settings, for: skill)
+        XCTAssertEqual(manual.model, "manual")
+        XCTAssertEqual(manual.effort, "high")
+    }
+
     @MainActor
     func testFastOrganizerOnlyOverridesBuiltInSelectionAndKeepsDefaultService() async throws {
         let key = UUID().uuidString
@@ -39,12 +78,8 @@ final class AIServiceTests: XCTestCase {
         XCTAssertEqual(catalog.configured(agy, settings: settings, for: skill).effort, "medium")
         let limited = AIModelCatalog(choices: ["codex": [.init(id: "demo", efforts: ["high"])]], codexModel: "demo")
         XCTAssertEqual(limited.configured(codex, settings: settings, for: skill).effort, "high")
-        var light = AIModelCatalog(choices: ["codex": [.init(id: "demo-high", efforts: ["high"]),
-                                                       .init(id: "demo-light", efforts: ["low"])]])
-        XCTAssertEqual(light.configured(codex, settings: settings, for: skill).model, "demo-light")
-        XCTAssertEqual(light.configured(codex, settings: settings).model, "")
-        light.codexModel = "demo"
-        XCTAssertEqual(light.configured(codex, settings: settings, for: skill).model, "demo")
+        let light = AIModelCatalog(choices: ["codex": [.init(id: "gpt-6-luna", efforts: ["low"])]], codexModel: "demo")
+        XCTAssertEqual(light.configured(codex, settings: settings, for: skill).model, "gpt-6-luna")
         XCTAssertEqual(light.configured(codex, settings: settings).model, "demo")
         var pinned = settings
         pinned.models["codex"] = "user-model"
@@ -60,6 +95,72 @@ final class AIServiceTests: XCTestCase {
         XCTAssertEqual(reopened.settings.service(for: reopened.organizer, available: [codex, agy]), "agy")
     }
 
+    func testCodexSpeedPreferenceAppliesToPanelQuickSkillAndOrganizerAndRestoresManualChoices() throws {
+        let codex = AIPoint(id: "codex", name: "Codex", path: "/fixture/codex")
+        let other = AIPoint(id: "agy", name: "Antigravity", path: "/fixture/agy")
+        let catalog = AIModelCatalog(choices: ["codex": [
+            .init(id: "gpt-6-luna", efforts: ["medium", "low", "none", "minimal"]),
+            .init(id: "pinned", efforts: ["high", "low", "minimal"])
+        ]])
+        var settings = AISettings()
+        settings.models = ["codex": "pinned", "agy": "other"]
+        settings.setEffort("high", for: "codex")
+        settings.setEffort("medium", for: "agy")
+        var organizer = AISkill.organizeSelection
+        organizer.serviceID = "codex"
+        let quick = try XCTUnwrap(settings.skills.first)
+        let original = catalog.configured(codex, settings: settings)
+        XCTAssertEqual(original.model, "pinned")
+        XCTAssertEqual(original.effort, "high")
+        let originalOther = catalog.configured(other, settings: settings)
+        settings.codexSpeedPreferred = true
+        let tasks: [AISkill?] = [nil, quick, organizer]
+        for skill in tasks {
+            let fast = catalog.configured(codex, settings: settings, for: skill)
+            XCTAssertEqual(fast.model, "gpt-6-luna")
+            XCTAssertEqual(fast.effort, "none")
+            XCTAssertEqual(fast.path, codex.path)
+            XCTAssertEqual(catalog.configured(other, settings: settings, for: skill), originalOther)
+        }
+        settings.codexSpeedPreferred = false
+        XCTAssertEqual(catalog.configured(codex, settings: settings), original)
+        XCTAssertEqual(catalog.configured(codex, settings: settings, for: quick), original)
+        let legacy = catalog.configured(codex, settings: settings, for: organizer)
+        XCTAssertEqual(legacy.model, "pinned")
+        XCTAssertEqual(legacy.effort, "minimal")
+        settings.models["codex"] = nil
+        XCTAssertEqual(catalog.configured(codex, settings: settings, for: organizer).effort, "none")
+    }
+
+    func testFastCodexRanksListedModelsAndUsesOnlyAdvertisedLowEfforts() {
+        var catalog = AIModelCatalog(codexModel: "gpt-6-luna", codexEffort: "high")
+        var settings = AISettings()
+        settings.codexSpeedPreferred = true
+        let point = AIPoint(id: "codex", name: "Codex", path: "")
+        XCTAssertNil(catalog.fastCodex)
+        XCTAssertEqual(catalog.configured(point, settings: settings).effort, "high")
+        catalog.choices["codex"] = [
+            .init(id: "other", efforts: ["none"]),
+            .init(id: "gpt-6-luna", efforts: ["high", "medium"]),
+            .init(id: "gpt-6.1-terra")
+        ]
+        XCTAssertNil(catalog.fastCodex)
+        XCTAssertEqual(catalog.configured(point, settings: settings).effort, "high")
+        catalog.choices["codex"] = [
+            .init(id: "gpt-5.6-luna", efforts: ["none"]),
+            .init(id: "gpt-6.2-sol", efforts: ["high", "low"]),
+            .init(id: "gpt-6.1-terra", efforts: ["low", "minimal"]),
+            .init(id: "gpt-6-luna", efforts: ["low", "minimal", "none"])
+        ]
+        for (id, effort) in [("gpt-6-luna", "none"), ("gpt-6.1-terra", "minimal"),
+                             ("gpt-6.2-sol", "low"), ("gpt-5.6-luna", "none")] {
+            XCTAssertEqual(catalog.fastCodex?.model, id)
+            XCTAssertEqual(catalog.fastCodex?.effort, effort)
+            catalog.choices["codex"]?.removeLast()
+        }
+        XCTAssertNil(catalog.fastCodex)
+    }
+
     @MainActor
     func testLocalModelFilesAndExplicitOverride() async throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -69,11 +170,18 @@ final class AIServiceTests: XCTestCase {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(text.utf8).write(to: url)
         }
-        try write(#"{"models":[{"slug":"example","visibility":"list","supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]},{"slug":"private","visibility":"hide"},{"slug":"--bad"}]}"#, ".codex/models_cache.json")
+        try write(#"""
+        {"models":[
+            {"slug":"example","visibility":"list","supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]},
+            {"slug":"gpt-6-luna","visibility":"hide","supported_reasoning_levels":[{"effort":"none"}]},
+            {"slug":"--bad"}
+        ]}
+        """#, ".codex/models_cache.json")
         try write("model = \"example\"\nmodel_reasoning_effort = 'high'\n[profiles.demo]\nmodel = \"nested\"", ".codex/config.toml")
         try write(#"{"models":{"0000":{"name":"fixture","serverModelName":"fixture-1"}}}"#, ".grok/agent-host/models_cache.json")
         let catalog = await AIModelCatalog.load(at: home)
         XCTAssertEqual(catalog.choices["codex"]?.map(\.id), ["example"])
+        XCTAssertNil(catalog.fastCodex)
         XCTAssertEqual(catalog.levels(service: "codex", model: ""), ["medium", "high"])
         XCTAssertEqual(catalog.choices["grok"]?.map(\.id), ["fixture-1"])
         var settings = AISettings()
@@ -149,28 +257,41 @@ final class AIServiceTests: XCTestCase {
         XCTAssertNil(AISkillImport.draft(String(repeating: "文", count: 6000), fallback: "demo"))
     }
 
-    @MainActor
-    func testSkillInventoryRejectsLinksAndWritableScripts() async throws {
+    func testManualSkillImportValidatesSelectedFileAndSizeLimits() throws {
         let fm = FileManager.default
-        let home = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: home) }
-        func make(_ folder: String) throws -> URL {
-            let url = home.appendingPathComponent(folder).appendingPathComponent("SKILL.md")
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("整理 {{input}}".utf8).write(to: url)
-            return url
-        }
-        let accepted = try make(".codex/skills/draft")
-        _ = try make(".agents/skills/draft")
-        _ = try make(".agents/skills/.hidden")
-        let writable = try make(".agents/skills/writable")
-        try fm.setAttributes([.posixPermissions: 0o666], ofItemAtPath: writable.path)
-        let outside = try make("outside/demo")
-        let linked = home.appendingPathComponent(".codex/skills/linked")
-        try fm.createSymbolicLink(at: linked, withDestinationURL: outside.deletingLastPathComponent())
-        let found = await AISkillImport.installed(home: home)
-        XCTAssertEqual(found.map { $0.resolvingSymlinksInPath().path }, [accepted.resolvingSymlinksInPath().path])
-        XCTAssertFalse(AISkillImport.isLocalSkill(outside, home: home))
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let folder = root.appendingPathComponent("整理笔记")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("Skill.MD")
+        try Data("整理 {{input}}".utf8).write(to: file)
+        let draft = try XCTUnwrap(AISkillImport.draft(from: file))
+        XCTAssertEqual(draft.name, "整理笔记")
+        XCTAssertEqual(draft.prompt(with: "原文"), "整理 原文")
+
+        let other = folder.appendingPathComponent("README.md")
+        try fm.copyItem(at: file, to: other)
+        XCTAssertNil(AISkillImport.draft(from: other))
+        let link = root.appendingPathComponent("SKILL.md")
+        try fm.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertNil(AISkillImport.draft(from: link))
+        let directory = root.appendingPathComponent("subfolder/SKILL.md")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        XCTAssertNil(AISkillImport.draft(from: directory))
+
+        try Data([0xFF, 0xFE, 0x61]).write(to: file)
+        XCTAssertNil(AISkillImport.draft(from: file))
+        try Data(repeating: 0x61, count: 16_385).write(to: file)
+        XCTAssertNil(AISkillImport.draft(from: file))
+
+        // Keep the body valid so only the file size distinguishes these cases.
+        let prefix = "---\ndescription: "
+        let suffix = "\n---\n整理 {{input}}"
+        let padding = String(repeating: "a", count: 65_536 - prefix.utf8.count - suffix.utf8.count)
+        try Data((prefix + padding + suffix).utf8).write(to: file)
+        XCTAssertEqual(AISkillImport.draft(from: file)?.instruction, "整理 {{input}}")
+        try Data((prefix + padding + "a" + suffix).utf8).write(to: file)
+        XCTAssertNil(AISkillImport.draft(from: file))
     }
 
     func testTranslationResolvesChineseVariantsAndShortIdentifiers() {

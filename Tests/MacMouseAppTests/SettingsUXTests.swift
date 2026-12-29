@@ -21,8 +21,15 @@ final class SettingsUXTests: XCTestCase {
         XCTAssertTrue(right.contains { $0.detail.contains("250 毫秒") })
         XCTAssertTrue(right.contains { $0.detail.contains("双指辅助点按") })
         XCTAssertTrue(right.contains { $0.detail.contains("打开开关") })
+        let capture = SettingsHelp(section: .capture, button: .right, config: config).tips
+        let release = capture.first { $0.title == "松开后直接截图" }
+        XCTAssertTrue(release?.detail.contains("鼠标和触控板") == true)
+        XCTAssertTrue(release?.detail.contains("先编辑再复制") == true)
         config.keys[.middle]?.hold = "none"
         XCTAssertFalse(SettingsHelp(section: .keys, button: .middle, config: config).tips.contains { $0.title.contains("长按") })
+        config.keys[.middle]?.holdUp = "copy"
+        let swipe = SettingsHelp(section: .keys, button: .middle, config: config).tips
+        XCTAssertTrue(swipe.contains { $0.title == "长按后上滑" && $0.detail.contains("250 毫秒") })
     }
 
     func testSidebarAndViewMenuExposeEveryPaneExactlyOnce() {
@@ -31,9 +38,9 @@ final class SettingsUXTests: XCTestCase {
         XCTAssertTrue(groups.allSatisfy { !$0.title.isEmpty && !$0.panes.isEmpty })
         XCTAssertEqual(groups.map(\.panes), [
             [.keys, .scroll, .panel, .rules],
-            [.menu, .basket, .clipboard, .capture, .recording],
+            [.menu, .basket, .clipboard, .phrases, .capture, .recording],
             [.aiServices, .skills],
-            [.library, .general]
+            [.library, .privacy, .general]
         ])
         let order = SettingsSection.navigationOrder
         XCTAssertEqual(order, groups.flatMap(\.panes))
@@ -41,14 +48,36 @@ final class SettingsUXTests: XCTestCase {
         XCTAssertEqual(order.count, SettingsSection.allCases.count)
     }
 
-    func testRegroupingPreservesExistingCommandNumberShortcuts() {
-        let original: [SettingsSection] = [.keys, .scroll, .panel, .menu, .library, .rules, .aiServices, .skills, .general]
-        for (index, pane) in original.enumerated() {
-            XCTAssertEqual(pane.keyEquivalent, String(index + 1), pane.title)
+    @MainActor
+    func testSettingsDescribeMouseActionsWithoutKeyboardBindings() {
+        for section in SettingsSection.allCases {
+            for button in MouseButtonID.allCases {
+                let tips = SettingsHelp(section: section, button: button, config: .default).tips
+                for tip in tips {
+                    for token in ["快捷键", "⌘", "⇧", "Shift", "Esc", "键盘"] {
+                        XCTAssertFalse((tip.title + tip.detail).contains(token), section.title)
+                    }
+                }
+            }
         }
-        for pane in SettingsSection.allCases where !original.contains(pane) {
-            XCTAssertTrue(pane.keyEquivalent.isEmpty, pane.title)
-        }
+        XCTAssertTrue(SettingsSection.results(for: "快捷键").isEmpty)
+        XCTAssertEqual(SettingsSection.results(for: "滚轮缩放").map(\.section), [.capture])
+        XCTAssertEqual(SettingsSection.results(for: "恢复原始大小").map(\.section), [.capture])
+        XCTAssertEqual(SettingsSection.results(for: "贴图动作").map(\.section), [.panel])
+        let tips = SettingsHelp(section: .capture, button: .right, config: .default).tips
+        XCTAssertTrue(tips.contains { $0.detail.contains("右击贴图") && $0.detail.contains("恢复原始大小") })
+    }
+
+    @MainActor
+    func testPinInstructionsFollowTheConfiguredMouseLayout() {
+        var config = MacMouseConfiguration.default
+        XCTAssertTrue(SettingsHelp.pinInstruction(for: config).contains("圆盘下方"))
+        config.keys[.middle]?.holdUp = "pinClipboard"
+        XCTAssertTrue(SettingsHelp.pinInstruction(for: config).contains("圆盘上"))
+        config.keys[.middle]?.hold = "none"
+        XCTAssertFalse(SettingsHelp.pinInstruction(for: config).contains("按住中键"))
+        config.usesAppPanels = true
+        XCTAssertTrue(SettingsHelp.pinInstruction(for: config).contains("分应用"))
     }
 
     func testSearchRanksTitlesAheadOfTopicsAndDeduplicatesSections() {
@@ -59,15 +88,23 @@ final class SettingsUXTests: XCTestCase {
         XCTAssertEqual(SettingsSection.results(for: "录屏").map(\.section), [.recording])
         XCTAssertEqual(SettingsSection.results(for: "剪贴板").map(\.section), [.clipboard])
         XCTAssertTrue(SettingsSection.results(for: "\t\n ").isEmpty)
+        XCTAssertTrue(SettingsSection.results(for: "Option 点按").isEmpty)
         XCTAssertTrue(SettingsSection.results(for: "不存在的设置项").isEmpty)
     }
 
     func testSearchFindsActionsByCommonTermsAndIgnoresLatinCase() {
+        let action = ActionCatalog.descriptor(for: "phrases", customActions: [:])
+        for term in ["常用语", "常用 Prompt", "prompt"] {
+            XCTAssertTrue(action.matchesActionSearch(term))
+            XCTAssertEqual(SettingsSection.results(for: term).first?.section, .phrases)
+        }
         let queries: [(String, SettingsSection)] = [
             ("finder", .menu), ("oCr", .panel), ("复制路径", .basket), ("文字存档", .clipboard),
             ("截屏", .capture), ("视频存档", .recording), ("辅助功能", .general), ("提示词", .skills),
+            ("常用文本", .phrases), ("系统操作", .skills), ("本机处理", .skills),
             ("触控板", .general), ("双指长按", .general), ("三指长按", .general),
             ("触控板双指", .general), ("辅助点按", .general), ("多台鼠标", .general),
+            ("长按后上滑", .keys), ("向上滑", .keys), ("中键上滑", .keys),
             ("外接鼠标", .general), ("按键映射", .general)
         ]
         for (query, pane) in queries {
@@ -281,7 +318,7 @@ extension SettingsUXTests {
     }
 
     @MainActor
-    func testUndoRestoresSideClickAndKeepsFixedGestures() async throws {
+    func testUndoRestoresSideClickAndKeepsIndependentPreferences() async throws {
         try withSettings { directory, defaults in
             let store = ConfigStore(baseDirectory: directory)
             let state = AppState(configStore: store, allowEventTap: false, startMonitors: false, preferences: defaults)
@@ -296,7 +333,7 @@ extension SettingsUXTests {
             state.undoBindingChange()
             let saved = store.load()
             XCTAssertEqual(saved.keys, before.keys)
-            XCTAssertEqual(saved.preferences.doubleRightClickToCollect, before.preferences.doubleRightClickToCollect)
+            XCTAssertNotEqual(saved.preferences.doubleRightClickToCollect, before.preferences.doubleRightClickToCollect)
             XCTAssertNotEqual(saved.preferences.reverseScroll, before.preferences.reverseScroll)
             XCTAssertFalse(state.canUndoBinding)
             state.config.keys[.front]?.click = "paste"
@@ -325,8 +362,8 @@ extension SettingsUXTests {
     @MainActor
     func testMiddleChoicesAreIndependentAndSupportReassignment() async throws {
         let targets = MouseBindingTarget.allCases.filter { $0.button == .middle }
-        XCTAssertEqual(targets, [.middleClick, .middleHold, .middleLeft, .middleRight])
-        XCTAssertEqual(targets.map { $0.actionID(in: .default) }, ["native", "panel", "prev", "next"])
+        XCTAssertEqual(targets, [.middleClick, .middleHold, .middleUp, .middleLeft, .middleRight])
+        XCTAssertEqual(targets.map { $0.actionID(in: .default) }, ["native", "panel", "none", "prev", "next"])
         for target in targets {
             let options = target.choices(in: .default)
             XCTAssertEqual(options.count, Set(options).count)
@@ -341,29 +378,59 @@ extension SettingsUXTests {
             defer { state.shutdown() }
             state.selectedSection = .keys
             state.selectedButton = .middle
-            let custom = CustomAction(id: "user-build", name: "构建", type: .shortcut, target: "⌘B")
+            let custom = CustomAction(id: "user-build", name: "构建", type: .appleShortcut, target: "构建")
             state.config.customActions[custom.id] = custom
             state.config.keys[.middle]?.desktopSpeed = 140
             MouseBindingTarget.middleClick.assign("copy", to: state)
             MouseBindingTarget.middleHold.assign("clipboard", to: state)
-            MouseBindingTarget.middleLeft.assign("kbd-⌘S", to: state)
+            MouseBindingTarget.middleUp.assign("pinClipboard", to: state)
+            MouseBindingTarget.middleLeft.assign("paste", to: state)
             XCTAssertTrue(state.config.binding(for: .middle).usesDesktopSwipe)
             MouseBindingTarget.middleRight.assign(custom.id, to: state)
             let saved = store.load()
-            XCTAssertEqual(targets.map { $0.actionID(in: saved) }, ["copy", "clipboard", "kbd-⌘S", custom.id])
-            XCTAssertEqual(MouseBindingTarget.middleLeft.choices(in: saved).first, "kbd-⌘S")
+            XCTAssertEqual(targets.map { $0.actionID(in: saved) }, ["copy", "clipboard", "pinClipboard", "paste", custom.id])
+            XCTAssertEqual(MouseBindingTarget.middleUp.choices(in: saved).first, "pinClipboard")
+            XCTAssertEqual(MouseBindingTarget.middleLeft.choices(in: saved).first, "paste")
             XCTAssertNil(saved.panelTriggerButton)
             XCTAssertFalse(saved.binding(for: .middle).usesDesktopSwipe)
             XCTAssertEqual(saved.binding(for: .middle).desktopSpeed, 140)
             let imported = try store.importJSONData(store.exportJSONData(for: saved))
             XCTAssertEqual(imported.keys, saved.keys)
             state.undoBindingChange()
-            XCTAssertEqual(targets.map { $0.actionID(in: store.load()) }, ["copy", "clipboard", "kbd-⌘S", "next"])
+            XCTAssertEqual(targets.map { $0.actionID(in: store.load()) }, ["copy", "clipboard", "pinClipboard", "paste", "next"])
             state.resetCurrentSection()
             XCTAssertEqual(store.load().keys, MacMouseConfiguration.default.keys)
             XCTAssertEqual(state.config.customActions[custom.id], custom)
             state.undoBindingChange()
             XCTAssertEqual(store.load().binding(for: .middle).desktopSpeed, 140)
+            XCTAssertEqual(store.load().binding(for: .middle).holdUp, "pinClipboard")
+        }
+    }
+
+    @MainActor
+    func testMiddleUpInheritsPanelUntilCustomizedAndCanRevert() throws {
+        try withSettings { directory, defaults in
+            let store = ConfigStore(baseDirectory: directory)
+            let state = AppState(configStore: store, allowEventTap: false, startMonitors: false, preferences: defaults)
+            defer { state.shutdown() }
+            let up = MouseBindingTarget.middleUp
+            let original = state.config.panelLayout(for: .global)
+            XCTAssertEqual(up.actionTitle(in: state.config), "沿用圆盘顶部")
+            let custom = CustomAction(id: "user-build", name: "构建", type: .appleShortcut, target: "构建")
+            state.config.customActions[custom.id] = custom
+            XCTAssertTrue(up.choices(in: state.config).contains(custom.id))
+            up.assign(custom.id, to: state)
+            XCTAssertEqual(up.actionTitle(in: store.load()), "构建")
+            XCTAssertEqual(store.load().middleHoldLayout(for: .global).slots.first, custom.id)
+            XCTAssertEqual(store.load().panelLayout(for: .global), original)
+            up.assign("none", to: state)
+            XCTAssertEqual(store.load().middleHoldLayout(for: .global), original)
+            state.undoBindingChange()
+            XCTAssertEqual(up.actionID(in: store.load()), custom.id)
+            MouseBindingTarget.middleHold.assign("none", to: state)
+            up.assign("none", to: state)
+            XCTAssertNil(up.unassignedTitle(in: state.config))
+            XCTAssertEqual(up.actionTitle(in: state.config), "未分配")
         }
     }
 
@@ -406,7 +473,7 @@ extension SettingsUXTests {
             state.config.assignPanelAction("paste", to: 0, for: .finder)
             state.config.sharedTools = ["clipboard"]
             state.config.browserTools = ["url"]
-            state.config.setBrowserShortcut("⌘T", id: "translatePage", in: "com.apple.Safari")
+            state.config.browserShortcuts = ["com.apple.Safari": ["translatePage": "⌘T"]]
 
             state.resetCurrentSection()
             let perApp = store.load()

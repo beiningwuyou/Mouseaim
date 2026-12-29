@@ -66,14 +66,6 @@ private final class TranslationPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func performClose(_ sender: Any?) { owner?.dismiss() }
-
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, event.keyCode == 53 {
-            owner?.dismiss()
-            return
-        }
-        super.sendEvent(event)
-    }
 }
 
 struct TranslationPair: Hashable {
@@ -175,7 +167,7 @@ struct SelectionTranslationView: View {
                 Button(action: close) {
                     Image(systemName: "xmark.circle.fill").font(.title3).symbolRenderingMode(.hierarchical).foregroundStyle(.secondary)
                         .frame(width: 28, height: 28).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("关闭翻译").help("关闭翻译 (Esc)")
+                }.buttonStyle(.plain).accessibilityLabel("关闭翻译").help("关闭翻译")
             }
             TranslationText(value: text).foregroundStyle(.secondary).frame(height: layout.excerptHeight)
             Divider()

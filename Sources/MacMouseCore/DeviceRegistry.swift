@@ -1,6 +1,7 @@
 import Foundation
 
 public enum DeviceTransport: String, Codable, Equatable, Sendable {
+    case bluetooth = "蓝牙"
     case bluetoothLowEnergy = "低功耗蓝牙"
     case usb = "USB 有线"
     case wireless24GHz = "2.4 GHz 接收器"
@@ -80,17 +81,20 @@ public enum DeviceRegistry {
         productName: String,
         vendorID: Int,
         productID: Int,
-        transportRaw: String?
+        transportRaw: String?,
+        locationID: Int? = nil
     ) -> DetectedMouseDevice {
         let upper = productName.uppercased()
         let isHarpeAce = isVerifiedHarpeAce(productName: productName, vendorID: vendorID, productID: productID)
 
         let transport: DeviceTransport
         let raw = (transportRaw ?? "").lowercased()
-        if raw.contains("bluetooth") || (vendorID == asusVendorID && productID == harpeAceBluetoothPID) {
+        if raw.contains("lowenergy") || raw.contains("low energy") || raw == "ble" || (vendorID == asusVendorID && productID == harpeAceBluetoothPID) {
             transport = .bluetoothLowEnergy
+        } else if raw.contains("bluetooth") {
+            transport = .bluetooth
         } else if raw.contains("usb") {
-            if upper.contains("RECEIVER") || upper.contains("OMNI") || upper.contains("2.4") {
+            if upper.contains("RECEIVER") || upper.contains("DONGLE") || upper.contains("LOGI BOLT") || upper.contains("OMNI") || upper.contains("2.4") {
                 transport = .wireless24GHz
             } else {
                 transport = .usb
@@ -102,7 +106,10 @@ public enum DeviceRegistry {
         let isTrackpad = upper.contains("TRACKPAD")
             || upper.contains("APPLE INTERNAL")
             || upper.contains("MAGIC TRACKPAD")
-        let id = "\(vendorID)-\(productID)-\(productName)"
+        // A shared receiver may expose several collections for one mouse.
+        // Deduplicate those without hiding identical devices on other USB ports.
+        let location = locationID.flatMap { $0 > 0 ? "-\($0)" : nil } ?? ""
+        let id = "\(vendorID)-\(productID)-\(productName)\(location)"
         return DetectedMouseDevice(
             id: id,
             productName: productName.isEmpty ? "未知鼠标" : productName,

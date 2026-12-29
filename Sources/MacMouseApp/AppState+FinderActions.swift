@@ -65,7 +65,8 @@ extension AppState {
     }
 
     private func isFinderMenuItemEnabled(_ id: String, in scene: FinderScene) -> Bool {
-        config.menuEntries(for: scene).contains { $0.id == id && $0.enabled }
+        FinderMenuAvailability.isSupportedInFinderMenu(actionID: id, customActions: config.customActions)
+            && config.menuEntries(for: scene).contains { $0.id == id && $0.enabled }
     }
 
     public func loadRealSelection(urls: [URL], targetDirectory: URL? = nil) {
@@ -181,32 +182,11 @@ extension AppState {
         presentFinderSheet(.customAction(context), files: files, directory: targetDir, scene: scene)
     }
 
-    /// Sends confirmed shortcuts only after Finder has taken focus.
     public func executeConfirmedFinderCustomAction(_ context: CustomActionConfirmContext) {
         let action = context.action
         switch action.type {
         case .shortcut:
-            guard let stroke = ShortcutParser.parse(action.target) else {
-                showToast("快捷键格式无效：\(action.target)")
-                return
-            }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let finderApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
-                finderApp?.activate()
-                for _ in 0..<12 {
-                    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" {
-                        break
-                    }
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
-                guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
-                    self.showToast("未能切回「访达」前台，已取消发送快捷键以避免误发。")
-                    return
-                }
-                SystemActionExecutor.postKeyStroke(stroke)
-            }
-
+            showToast("此动作已停用，请在动作库选择其他方式。")
         case .openApp:
             let trimmed = action.target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
@@ -289,6 +269,10 @@ extension AppState {
         let selection = FinderSelection(loadedFiles: realSelectedURLs, targetDirectory: realTargetDirectory,
                                         overrideURLs: overrideURLs)
         if let custom = config.customActions[actionID] {
+            guard FinderMenuAvailability.isSupportedInFinderMenu(actionID: actionID, customActions: config.customActions) else {
+                showToast("此动作已停用，请在动作库选择其他方式。")
+                return
+            }
             presentSheetAfterWindowReady { state in
                 .customAction(.init(action: custom, scene: state.selectedScene,
                                     targetDirectory: selection.directory, selectedFiles: selection.files))

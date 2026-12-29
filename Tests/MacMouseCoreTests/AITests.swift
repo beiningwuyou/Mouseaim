@@ -110,10 +110,11 @@ extension AITests {
         XCTAssertEqual(value.organizeSelection.name, "整理当前文段")
         let original = "列表停输 300 毫秒再查。\n不要覆盖新结果。"
         let prompt = try XCTUnwrap(value.organizeSelection.prompt(with: original))
-        XCTAssertTrue(prompt.contains("尽量不超过原文长度"))
+        XCTAssertTrue(prompt.contains("专业书面稿"))
+        XCTAssertFalse(prompt.contains("编程 Agent"))
         XCTAssertTrue(prompt.hasSuffix("\n\n" + original))
         XCTAssertEqual(value.organizeSelection.output, .preview)
-        XCTAssertEqual(value.quickSkills, value.skills)
+        XCTAssertEqual(value.quickSkills, value.skills + value.localSkills)
         value.organizer = value.skills[0].id
         value.skills[0].showInQuickPanel = false
         XCTAssertFalse(value.quickSkills.contains(value.skills[0]))

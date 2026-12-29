@@ -2,7 +2,7 @@
 
 **解放左手，只用右手鼠标。** 长按右键截图，双击右键收文件，长按中键选工具。触控板也能双指框选、三指开圆盘。
 
-**[下载 Mac 版 1.22.0](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0.dmg)** · [产品官网](https://mouseaim.sheerpeacock256.chatgpt.site/) · [在线体验](https://mouseaim.sheerpeacock256.chatgpt.site/#try-wheel) · [90 秒宣传片](https://mouseaim.sheerpeacock256.chatgpt.site/media/mouseaim-122-B-Xvk9JY.mp4) · [安装与授权](#下载安装) · [从源码构建](#从源码构建)
+**[下载 Mac 版 1.22.0](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0.dmg)** · [产品官网](https://mouseaim.sheerpeacock256.chatgpt.site/) · [在线体验](https://mouseaim.sheerpeacock256.chatgpt.site/#try-wheel) · [90 秒宣传片](https://mouseaim.sheerpeacock256.chatgpt.site/#film) · [安装与授权](#下载安装) · [从源码构建](#从源码构建)
 
 Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公证](#下载安装)
 
@@ -62,7 +62,7 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
 2. 从菜单栏打开「Mouseaim 设置… → 通用」，按提示授予辅助功能权限。截图、录屏和图片识字需另开屏幕访问权限。使用访达右键菜单时，在系统设置中启用 Mouseaim 访达扩展。
 3. 在「通用 → 使用引导」试做手势，选择日常办公、设计创作、程序开发或学习研究预设。想先练习，可以用「试用手势」和「试用面板」，不会执行实际命令。
 
-> **安装提示**　当前 DMG 适用于 Apple 芯片 Mac，采用本地签名，尚未通过 Apple 公证。macOS 可能阻止打开。发布页提供 SHA-256 校验值。
+> **安装提示**　当前 DMG 适用于 Apple 芯片 Mac，采用本地签名，尚未通过 Apple 公证。macOS 可能阻止打开。可在[发布页](https://github.com/beiningwuyou/Mouseaim/releases/tag/v1.22.0)核对 SHA-256。升级后请在「剪贴板」复查历史和文字存档，并核对 [AI 发送设置](PRIVACY.md)。
 
 ## 常用操作
 
@@ -256,9 +256,9 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
 
 ## 宣传片
 
-官网 [mouseaim.sheerpeacock256.chatgpt.site](https://mouseaim.sheerpeacock256.chatgpt.site/) 提供分章节播放和在线体验。点击下方封面可直接观看完整视频。
+官网 [mouseaim.sheerpeacock256.chatgpt.site](https://mouseaim.sheerpeacock256.chatgpt.site/) 提供分章节播放和在线体验。点击下方封面，在官网播放器里观看或跳转到任一章节。
 
-[![点击播放《就在指针旁》，90 秒实机录屏与 1.22 界面演示](docs/media/mouseaim.jpg)](https://mouseaim.sheerpeacock256.chatgpt.site/media/mouseaim-122-B-Xvk9JY.mp4)
+[![点击播放《就在指针旁》，90 秒实机录屏与 1.22 界面演示](docs/media/mouseaim.jpg)](https://mouseaim.sheerpeacock256.chatgpt.site/#film)
 
 Mouseaim is a native macOS utility for mouse and trackpad gestures, screenshots, screen recording, floating images and file collection. Built with SwiftUI and AppKit. The interface is in Simplified Chinese.
 

@@ -4,7 +4,7 @@
 
 **官网**　[mouseaim.sheerpeacock256.chatgpt.site](https://mouseaim.sheerpeacock256.chatgpt.site/)
 
-[下载 1.22.0 · Mac 版](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0.dmg)　·　[在线体验贴图与粘贴](https://mouseaim.sheerpeacock256.chatgpt.site/#try-wheel)　·　[观看 90 秒宣传片](https://mouseaim.sheerpeacock256.chatgpt.site/media/mouseaim-122-B-Xvk9JY.mp4)　·　[从源码构建](#从源码构建)
+[下载 1.22.0 · Mac 版](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0.dmg)　·　[在线体验贴图与粘贴](https://mouseaim.sheerpeacock256.chatgpt.site/#try-wheel)　·　[观看 90 秒宣传片](https://mouseaim.sheerpeacock256.chatgpt.site/media/mouseaim-122-B-Xvk9JY.mp4)　·　[下载 1080p 视频](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0-Demo.mp4)　·　[从源码构建](#从源码构建)
 
 [![Mouseaim 宣传片《就在指针旁》，点击观看 90 秒实机录屏与 1.22 界面演示](docs/media/mouseaim.jpg)](https://mouseaim.sheerpeacock256.chatgpt.site/media/mouseaim-122-B-Xvk9JY.mp4)
 
@@ -14,25 +14,46 @@ Mouseaim is a native macOS utility for mouse and trackpad gestures, screenshots,
 
 长按右键约 350 毫秒，看到十字后拖动，松开即可截图。在窗口内稍停，蓝框会吸附整个窗口。截图默认复制并存档，点浮条上的「贴图」就能边看边用。
 
-| 框选后贴到桌面 | 在贴图总览里多选、分享 |
-| --- | --- |
-| ![实机演示，框选访达窗口的一部分，松开后从浮条贴图](docs/media/region-capture.gif) | ![贴图总览，已选中三张贴图，右下角可分享](docs/media/pin-gallery.jpg) |
+<table>
+  <tr>
+    <th width="50%">框选后贴到桌面</th>
+    <th width="50%">在贴图总览里多选、分享</th>
+  </tr>
+  <tr>
+    <td><a href="docs/media/region-capture.gif"><img width="720" src="docs/media/region-capture.gif" alt="实机演示，框选访达窗口的一部分，松开后从浮条贴图"></a></td>
+    <td><a href="docs/media/pin-gallery.jpg"><img width="720" src="docs/media/pin-gallery.jpg" alt="贴图总览，已选中三张贴图，右下角可分享"></a></td>
+  </tr>
+</table>
 
 ## 区域录屏与 GIF
 
 框选时按住右键，点一下中键，蓝框变红。松开右键开始录制，再点浮条上的红色停止按钮结束。录制中可以暂停，也可以拖动四向箭头移动录制区域。
 
-| 选区录屏与移动录制区域 | 录完后转为 GIF |
-| --- | --- |
-| ![实机演示，框选、开始录屏、移动录制区域并停止](docs/media/region-recording.gif) | ![录屏保存后，浮条上可以点转为 GIF 或打开](docs/media/recording-gif.jpg) |
+<table>
+  <tr>
+    <th width="50%">选区录屏与移动录制区域</th>
+    <th width="50%">录完后转为 GIF</th>
+  </tr>
+  <tr>
+    <td><a href="docs/media/region-recording.gif"><img width="720" src="docs/media/region-recording.gif" alt="实机演示，框选、开始录屏、移动录制区域并停止"></a></td>
+    <td><a href="docs/media/recording-gif.jpg"><img width="720" src="docs/media/recording-gif.jpg" alt="录屏保存后，浮条上可以点转为 GIF 或打开"></a></td>
+  </tr>
+</table>
 
 录屏需要 macOS 15 或更高版本。视频包含指针，保存为无声的 H.264 MP4。选择「转为 GIF」后，动图和原视频都会保留。
 
 ## 1.22 新增的圆盘操作
 
-| 贴图，只缩放指针下的那张 | 粘贴，记住打开圆盘时指向的输入框 |
-| --- | --- |
-| ![界面演示，长按中键贴图，两张图片重叠时单独缩放最上层图片](docs/media/pin-zoom.gif) | ![在选片备注处打开圆盘，滑到粘贴后松手](docs/media/pointer-paste.jpg) |
+<table>
+  <tr>
+    <th width="50%">贴图，只缩放指针下的那张</th>
+    <th width="50%">粘贴，记住打开圆盘时指向的输入框</th>
+  </tr>
+  <tr>
+    <td><a href="docs/media/pin-zoom.gif"><img width="720" src="docs/media/pin-zoom.gif" alt="界面演示，长按中键贴图，两张图片重叠时单独缩放最上层图片"></a></td>
+    <td><a href="docs/media/pointer-paste.jpg"><img width="720" src="docs/media/pointer-paste.jpg" alt="在选片备注处打开圆盘，滑到粘贴后松手"></a></td>
+  </tr>
+</table>
 
 - **贴图**　右键复制图片，长按中键，滑到「贴图」松手。滚动滚轮或在触控板上捏合，只缩放指针下最上层的贴图。右击图片可恢复原始大小。
 - **粘贴**　将指针放在前台应用的目标输入框，长按中键，滑到「粘贴」松手。Mouseaim 调用原应用的粘贴菜单，不模拟按键，也不自动发送。无法确认目标时，请在输入框上右击选择粘贴。

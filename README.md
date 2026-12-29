@@ -1,6 +1,8 @@
 # <img src="docs/media/mouseaim-icon.png" width="40" height="40" alt=""> Mouseaim
 
-**解放左手，只用右手鼠标。** 长按右键截图，双击右键收文件，长按中键选工具。触控板也能双指框选、三指开圆盘。
+**少开几个 App，才是最大的效率工具。**
+
+Mouseaim 把 Mac 上常用的截图、录屏、贴图、剪贴板和文件中转放进一个 App。长按鼠标中键，或用三指按住触控板，就能在指针旁打开快捷圆盘。圆盘上只留你常用的工具，不用再记一套快捷键。
 
 **[下载 Mac 版 1.22.0](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0.dmg)** · [产品官网](https://mouseaim.sheerpeacock256.chatgpt.site/) · [在线体验](https://mouseaim.sheerpeacock256.chatgpt.site/#try-wheel) · [90 秒宣传片](https://mouseaim.sheerpeacock256.chatgpt.site/#film) · [安装与授权](#下载安装) · [从源码构建](#从源码构建)
 
@@ -37,8 +39,8 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
     <td width="50%"><a href="docs/media/pointer-paste.gif"><img src="docs/media/pointer-paste.gif" alt="将示例文字粘贴到选片备注，保留交付说明，不发送表单"></a></td>
   </tr>
   <tr>
-    <th><a href="#右键截图与桌面贴图">右键截图</a> · 框选后贴到桌面</th>
-    <th><a href="#区域录屏与-gif">区域录屏</a> · 边录边移动取景框</th>
+    <th><a href="#右键截图与桌面贴图">长按右键截图</a> · 框选后贴到桌面</th>
+    <th><a href="#区域录屏与-gif">区域录屏</a> · 长按右键框选，再点中键</th>
   </tr>
   <tr>
     <td width="50%"><a href="docs/media/region-capture.gif"><img src="docs/media/region-capture.gif" alt="在访达框选，点击贴图，拖动图片并在总览里选中三张图"></a></td>
@@ -54,7 +56,13 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
   </tr>
 </table>
 
-点击动图可放大。首行用 1.22 界面和示例数据演示，其余为实机录屏，已缩短 AI 等待时间。[下载 1080p 宣传片](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0-Demo.mp4)
+点击动图可放大。首行用 1.22 界面和示例数据演示，其余为实机录屏，已缩短 AI 等待时间。[下载 1080p 宣传片](https://mouseaim.sheerpeacock256.chatgpt.site/media/Mouseaim-1.22.0-Demo.mp4)
+
+### 我为什么做 Mouseaim
+
+截张图，录一小段操作，找回上一次复制的那句话。以前为了这些小事，我的 Mac 上常开着四五个 App，每个却只用其中一两项功能。所以我把每天用得上的功能放到了鼠标按键和快捷圆盘里。出门没带鼠标，用触控板也能操作。
+
+最近我常用 Agent。文件散在几个文件夹里，我就边找边收进[中转站](#文件中转与网页摘录)，最后一起拖进对话框。提示词写得有点绕，就选中草稿，用[快捷 Skill](#ai-整理与快捷-skill)改一遍，在 AI 面板里读完再决定要不要替换。平时截图、录屏、查剪贴板，都不用配置 AI 服务。
 
 ## 下载安装
 
@@ -80,7 +88,7 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
 
 ## 快捷圆盘与侧键
 
-**先试一次贴图**　右击图片并复制，长按中键，保持按下，滑到圆盘下方的「贴图」再松手。如果经常贴图，打开「按键与手势 → 前侧键 → 单击」，选择「贴出剪贴板图片」。
+**先试一次贴图**　复制图片，长按鼠标中键或用三指按住触控板，滑到圆盘下方的「贴图」再松手。如果经常贴图，打开「按键与手势 → 前侧键 → 单击」，选择「贴出剪贴板图片」。
 
 | 设置入口 | 可以怎样改 |
 | --- | --- |
@@ -113,7 +121,7 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
 
 ## 区域录屏与 GIF
 
-1. 右键框选时保持按下，点一下中键。蓝框变红表示准备录制，再点一次中键可切回截图。红框下松开右键开始录制。也可以在「屏幕录制」选区域，或用圆盘「全屏录像」。
+1. **长按右键**拖出选区，保持右键按下，点一下中键。选框变红后，松开右键开始录制。想切回截图，在松开右键前再点一次中键。用触控板时，双指长按框选，松手后点浮条上的「录制选区」。也可以在「屏幕录制」选区域，或用圆盘「全屏录像」。
 2. 拖动浮条上的四向箭头移动录制范围。录制中可以暂停、继续，点红色停止按钮结束。移动应用窗口时，录制范围不会自动跟随。
 3. 录制完成后点「转为 GIF」，在视频旁生成动图并保留 MP4。也可从「屏幕录制」选择以前的 MP4 转换，或将上次录屏加入中转站。
 
@@ -142,6 +150,7 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
 
 - **预览和挑选**　指针停在卡片上，可预览本地图片、摘录、文本及部分 PDF、文档和视频缩略图。点选、框选或全选，点空白处取消。没有勾选时操作全部。
 - **复制与交付**　用「＋」从剪贴板添加内容。可复制文件、路径、文件名或文本内容，也可粘贴、拖出、分享、压缩为 ZIP、移动或复制到指定目录。
+- **给 Agent 指明文件位置**　如果 Agent 已获准读取这些本地文件，在中转站选中多项，打开复制菜单，点「复制路径」，一次把所有路径粘进草稿。
 - **长期保留**　隐藏面板会保留列表，退出会清理临时项目。网页摘录、照片导出和贴图副本要留存，请先用「复制到…」。清空中转站不会删除原文件。
 
 ## 访达右键菜单
@@ -258,9 +267,9 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
 
 官网 [mouseaim.sheerpeacock256.chatgpt.site](https://mouseaim.sheerpeacock256.chatgpt.site/) 提供分章节播放和在线体验。点击下方封面，在官网播放器里观看或跳转到任一章节。
 
-[![点击播放《就在指针旁》，90 秒实机录屏与 1.22 界面演示](docs/media/mouseaim.jpg)](https://mouseaim.sheerpeacock256.chatgpt.site/#film)
+[![点击播放《少开几个 App，才是最大的效率工具》，90 秒实机录屏与 1.22 界面演示](docs/media/mouseaim.jpg)](https://mouseaim.sheerpeacock256.chatgpt.site/#film)
 
-Mouseaim is a native macOS utility for mouse and trackpad gestures, screenshots, screen recording, floating images and file collection. Built with SwiftUI and AppKit. The interface is in Simplified Chinese.
+Mouseaim brings screenshots, screen recording, floating images, clipboard history and file collection together in one Mac app. Hold the middle mouse button or press and hold with three fingers on the trackpad to open your tools at the pointer. Built with SwiftUI and AppKit. The interface is in Simplified Chinese.
 
 ## 从源码构建
 

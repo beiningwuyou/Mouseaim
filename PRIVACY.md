@@ -61,7 +61,7 @@
 ## 网页与外部服务
 
 - 查找网页原图时，Mouseaim 可能向支持的图片服务请求原图地址，检查图片是否可用。该请求不携带浏览器 Cookie。随后打开网页或图片时使用浏览器自身的设置。系统翻译、浏览器扩展、快捷指令和分享目标各自决定如何处理数据。
-- [官网在线体验](https://mouseaim.sheerpeacock256.chatgpt.site/#try-wheel)使用示例图片和文字，不读取系统剪贴板、屏幕或个人文件，也不调用 AI 服务。访问官网时，托管服务可能设置 `__cf_bm` Cookie，用于识别自动化流量。详见 [Cloudflare 的 Cookie 说明](https://developers.cloudflare.com/fundamentals/reference/policies-compliances/cloudflare-cookies/)。
+- [官网在线体验](https://mouseaim.beiningwuyou.com/#try-wheel)使用示例图片和文字，不读取系统剪贴板、屏幕或个人文件，也不调用 AI 服务。访问官网时，托管服务可能设置 `__cf_bm` Cookie，用于识别自动化流量。详见 [Cloudflare 的 Cookie 说明](https://developers.cloudflare.com/fundamentals/reference/policies-compliances/cloudflare-cookies/)。
 
 ## 反馈问题
 

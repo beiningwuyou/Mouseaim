@@ -4,7 +4,7 @@
 
 Mouseaim 把 Mac 上常用的截图、录屏、贴图、剪贴板和文件中转放进一个 App。长按鼠标中键，或用三指按住触控板，就能在指针旁打开快捷圆盘。圆盘上只留你常用的工具，不用再记一套快捷键。
 
-**[下载 Mac 版 1.22.0](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0.dmg)** · [产品官网](https://mouseaim.sheerpeacock256.chatgpt.site/) · [在线体验](https://mouseaim.sheerpeacock256.chatgpt.site/#try-wheel) · [90 秒宣传片](https://mouseaim.sheerpeacock256.chatgpt.site/#film) · [安装与授权](#下载安装) · [从源码构建](#从源码构建)
+**[下载 Mac 版 1.22.0](https://github.com/beiningwuyou/Mouseaim/releases/download/v1.22.0/Mouseaim-1.22.0.dmg)** · [产品官网](https://mouseaim.beiningwuyou.com/) · [在线体验](https://mouseaim.beiningwuyou.com/#try-wheel) · [90 秒宣传片](https://mouseaim.beiningwuyou.com/#film) · [安装与授权](#下载安装) · [从源码构建](#从源码构建)
 
 Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公证](#下载安装)
 
@@ -56,7 +56,7 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
   </tr>
 </table>
 
-点击动图可放大。首行用 1.22 界面和示例数据演示，其余为实机录屏，已缩短 AI 等待时间。[下载 1080p 宣传片](https://mouseaim.sheerpeacock256.chatgpt.site/media/Mouseaim-1.22.0-Demo.mp4)
+点击动图可放大。首行用 1.22 界面和示例数据演示，其余为实机录屏，已缩短 AI 等待时间。[下载 1080p 宣传片](https://mouseaim.beiningwuyou.com/media/Mouseaim-1.22.0-Demo.mp4)
 
 ### 我为什么做 Mouseaim
 
@@ -173,7 +173,7 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
 - 要找回之前复制的内容，在「剪贴板」启用历史，再从圆盘打开「剪贴板」。可搜索记录，删除单条或清空列表。点记录重新复制，点旁边的「粘贴」回填，点图钉贴出图片，也可加入中转站。
 - 新安装默认关闭历史和 TXT 存档。历史在内存中最多保留 50 条，合计不超过 96 MiB。可暂停记录 5 分钟、15 分钟或 1 小时，或按应用排除。关闭历史会清空内存记录，已存档文件仍保留。
 
-[用两张示例图片和两个输入框试一遍](https://mouseaim.sheerpeacock256.chatgpt.site/#try-wheel)，网页不会读取系统剪贴板。
+[用两张示例图片和两个输入框试一遍](https://mouseaim.beiningwuyou.com/#try-wheel)，网页不会读取系统剪贴板。
 
 ## 识字与翻译
 
@@ -265,9 +265,9 @@ Apple 芯片 · macOS 14+ · 录屏需 macOS 15+ · [本地签名，尚未公�
 
 ## 宣传片
 
-官网 [mouseaim.sheerpeacock256.chatgpt.site](https://mouseaim.sheerpeacock256.chatgpt.site/) 提供分章节播放和在线体验。点击下方封面，在官网播放器里观看或跳转到任一章节。
+官网 [mouseaim.beiningwuyou.com](https://mouseaim.beiningwuyou.com/) 提供分章节播放和在线体验。点击下方封面，在官网播放器里观看或跳转到任一章节。
 
-[![点击播放《少开几个 App，才是最大的效率工具》，90 秒实机录屏与 1.22 界面演示](docs/media/mouseaim.jpg)](https://mouseaim.sheerpeacock256.chatgpt.site/#film)
+[![点击播放《少开几个 App，才是最大的效率工具》，90 秒实机录屏与 1.22 界面演示](docs/media/mouseaim.jpg)](https://mouseaim.beiningwuyou.com/#film)
 
 Mouseaim brings screenshots, screen recording, floating images, clipboard history and file collection together in one Mac app. Hold the middle mouse button or press and hold with three fingers on the trackpad to open your tools at the pointer. Built with SwiftUI and AppKit. The interface is in Simplified Chinese.
 
